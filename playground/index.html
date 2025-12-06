@@ -1,0 +1,113 @@
+﻿<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>StellaEL Playground</title>
+
+    <script type="module">
+        import { codeToHtml } from "https://esm.sh/shiki@1.14.1";
+
+        window.highlightCode = async function () {
+            const code = document.getElementById("input").value;
+
+            const html = await codeToHtml(code, {
+                lang: "txt",
+                theme: "github-dark"
+            });
+
+            document.getElementById("highlight").innerHTML = html;
+        };
+    </script>
+
+    <style>
+        body {
+            background: #1e1e1e;
+            color: #ddd;
+            font-family: Consolas, monospace;
+            margin: 0;
+        }
+        #container {
+            display: flex;
+            height: 100vh;
+        }
+        #input {
+            width: 50%;
+            background: #111;
+            color: #eee;
+            border: none;
+            outline: none;
+            padding: 16px;
+            font-size: 16px;
+            resize: none;
+        }
+        #right {
+            width: 50%;
+            background: #181818;
+            padding: 16px;
+            overflow-y: auto;
+        }
+        #run {
+            position: absolute;
+            top: 12px;
+            right: 12px;
+            padding: 8px 16px;
+            background: #3a86ff;
+            color: white;
+            border: none;
+            border-radius: 4px;
+            cursor: pointer;
+        }
+        #result {
+            margin-top: 20px;
+            padding: 12px;
+            background: #202020;
+            border-left: 4px solid #3a86ff;
+            white-space: pre-wrap;
+            font-size: 15px;
+        }
+    </style>
+</head>
+
+<body>
+
+<button id="run">Run</button>
+
+<div id="container">
+    <textarea id="input" oninput="highlightCode()">
+        5 AS x; x GT 3 AND {name: STR("Jdoe"), city: "IST"}.name EQ STR("Jdoe")
+    </textarea>
+
+    <div id="right">
+        <h3>Syntax Highlight</h3>
+        <div id="highlight"></div>
+
+        <h3>Result</h3>
+        <div id="result">Waiting...</div>
+    </div>
+</div>
+
+<script type="module">
+    import init, { exec_wasm } from "./wasm/stellael.js";
+
+
+    try {
+        await init(); // WASM yükleniyor
+    } catch (e) { console.log("wasm yuklenemedi")}
+
+    document.getElementById("run").onclick = () => {
+        const expr = document.getElementById("input").value.trim();
+
+        try {
+            const output = exec_wasm(expr);
+            document.getElementById("result").innerText = output;
+        } catch (err) {
+            document.getElementById("result").innerText = "Runtime Error:\n" + err;
+        }
+    };
+
+    // İlk highlight
+    highlightCode();
+</script>
+
+</body>
+</html>

@@ -1,147 +1,103 @@
 ﻿use crate::token_type::TokenTypes;
 
-/// Abstract Syntax Tree (AST) for a parsed StellaEL expression.
+/// One executable unit in StellaEL.
+/// A program may contain:
 ///
-/// This is the high-level, language-agnostic representation of an input string.
-/// The pipeline is:
+///   expr                 (expression statement)
+///   expr AS name         (alias statement)
 ///
-/// ```text
-///  &str  ──Lexer──>  Vec<TokenTypes>  ──Parser──>  Expr  ──Evaluator──>  Value
-/// ```
+/// Aliases bind values into context during evaluation.
+#[derive(Debug, Clone)]
+pub enum Statement {
+    /// name = evaluate(expr)
+    Alias {
+        name: String,
+        expr: Expr,
+    },
+
+    /// Final expression (e.g. query, filter, transform)
+    Expr(Expr),
+}
+
+/// A whole program = sequence of statements.
+/// Only the *last* statement’s value is returned by evaluator.
+/// All others must be Alias statements or they produce an error.
+#[derive(Debug, Clone)]
+pub struct Program {
+    pub statements: Vec<Statement>,
+}
+
+/// The core Abstract Syntax Tree of StellaEL.
 ///
-/// The evaluator only needs to work with this enum; it does not care about
-/// the original source layout (whitespace, exact casing, etc.).
+/// Everything — operators, function calls, DSL constructs —
+/// is normalized into `Expr::FuncCall`.
+///
+/// Examples:
+///   3 EQ 5            → FuncCall("EQ", params=[3,5], owned=None)
+///   NOT x             → FuncCall("NOT", params=[x])
+///   NTH(2) OF arr     → FuncCall("NTH", params=[2], owned=Some(arr))
+///
+/// Array/Object literals remain as literals.
+/// Alias expressions exist *inside* an Expr, unlike top-level Statement::Alias.
 #[derive(Debug, Clone)]
 pub enum Expr {
-    /// Variable / identifier reference.
-    ///
-    /// Examples:
-    /// - `username`
-    /// - `age`
-    /// - `price_with_tax`
-    ///
-    /// At evaluation time this is resolved against a [`Context`] by name.
+    /// Identifier lookup (variables, aliases, parameters…)
     Ident(String),
 
-    /// String literal produced by `STR(...)`.
+    /// Function / operator call.
     ///
-    /// All characters between `STR(` and the matching `)` are taken **as-is**
-    /// (including spaces), e.g.:
+    /// name   → canonical function/operator name (resolved by registry)
+    /// params → positional arguments
+    /// owned  → optional owned-object (used by `OF`)
     ///
-    /// ```text
-    /// STR(john doe)        → LiteralString("john doe")
-    /// STR(a(b)c)           → LiteralString("a(b)c")
-    /// STR({"k": "v"})      → LiteralString("{\"k\": \"v\"}")
-    /// ```
+    /// Example:
+    ///   COUNT OF PRODUCTS
+    /// becomes:
+    ///   FuncCall {
+    ///       name: "COUNT",
+    ///       params: [],
+    ///       owned: Some(Expr::Ident("PRODUCTS"))
+    ///   }
+    ///
+    FuncCall {
+        name: String,
+        params: Vec<Expr>,
+        owned: Option<Box<Expr>>,
+    },
+
+    /// “Raw” string literal (from STR(...))
     LiteralString(String),
 
-    /// Numeric literal (always stored as `f64`).
-    ///
-    /// Supported input formats include:
-    ///
-    /// ```text
-    /// 2        → 2.0
-    /// 3.14     → 3.14
-    /// 1e5      → 100000.0
-    /// 1.5e-2   → 0.015
-    /// ```
-    ///
-    /// The unary `-` is represented as a separate [`UnaryOp`] node, not
-    /// baked into this value (i.e. `-5` parses as `UnaryOp { op: "-", expr: LiteralNumber(5.0) }`).
+    /// f64 numeric literal
     LiteralNumber(f64),
 
-    /// Unary operator application.
-    ///
-    /// Examples:
-    ///
-    /// ```text
-    /// NOT username
-    /// -age
-    /// NOT EMPTY email
-    /// ```
-    ///
-    /// The `op` field holds the operator text exactly as it was tokenized
-    /// (e.g. `"NOT"`, `"-"`, `"NOT EMPTY"`).
-    UnaryOp {
-        /// Operator token text (e.g. `"NOT"`, `"-"`, `"NOT EMPTY"`).
-        op: String,
+    /// Array literal: [a, b, c]
+    ArrayLiteral(Vec<Expr>),
 
-        /// Expression the operator is applied to.
+    /// Object literal: [ key : value , ... ]
+    ObjectLiteral(Vec<(String, Expr)>),
+
+/// Expression-level alias: (expr AS name)
+    ///
+    /// This is different from Statement::Alias, which is top-level.
+    Alias {
+        alias: String,
         expr: Box<Expr>,
     },
 
-    /// Binary operator application: `left OP right`.
-    ///
-    /// Examples:
-    ///
-    /// ```text
-    /// username IS NOT EQUAL STR(jdoe)
-    /// (2 + 3) * 4
-    /// age GT 18
-    /// price NOT LT 100
-    /// ```
-    ///
-    /// The parser has already applied precedence and associativity rules,
-    /// so this tree is fully disambiguated:
-    ///
-    /// ```text
-    /// 2 + 3 * 4
-    /// ```
-    ///
-    /// becomes:
-    ///
-    /// ```text
-    /// BinaryOp {
-    ///     left:  LiteralNumber(2.0),
-    ///     op:    "+",
-    ///     right: BinaryOp {
-    ///         left:  LiteralNumber(3.0),
-    ///         op:    "*",
-    ///         right: LiteralNumber(4.0),
-    ///     }
-    /// }
-    /// ```
-    BinaryOp {
-        /// Left-hand side operand.
-        left: Box<Expr>,
-
-        /// Operator token text (e.g. `"GT"`, `"IS NOT EQUAL"`, `"+"`).
-        ///
-        /// This is kept as a string so that:
-        /// - the lexer/parser stay simple
-        /// - the evaluator can dispatch on a small set of known operators
-        /// - new operators can be added without changing the AST shape.
-        op: String,
-
-        /// Right-hand side operand.
-        right: Box<Expr>,
+    FieldAccess {
+        object: Box<Expr>,
+        field: String,
     },
+    
+    Statements(Vec<Expr>),
+
 }
 
-/// Errors that can occur while parsing a token stream into an [`Expr`].
-///
-/// The parser is intentionally minimal and fails fast; it does not attempt
-/// advanced error recovery or diagnostics (yet).
+/// Any parse failure (unexpected tokens, incomplete input, etc.)
 #[derive(Debug, Clone)]
 pub enum ParseError {
-    /// The input ended before a complete expression could be parsed.
-    ///
-    /// Example:
-    /// ```text
-    /// 1 +
-    ///   ^─ EOF here
-    /// ```
     UnexpectedEof,
-
-    /// A token was encountered where a different kind of construct was expected.
-    ///
-    /// For example, seeing `")"` where an expression was expected, or an
-    /// identifier where a binary operator was required.
     UnexpectedToken(TokenTypes),
-
-    /// No valid expression could be parsed at the current position.
-    ///
-    /// This is typically raised when `parse_prefix` cannot recognize any
-    /// valid starting form (identifier, literal, unary operator, or `(`).
     ExpectedExpression,
 }

@@ -1,410 +1,389 @@
-﻿
-
-use crate::ast::{Expr, ParseError};
+﻿use crate::ast::Expr;
+use crate::function::{FunctionKind, FunctionRegistry};
 use crate::token_type::TokenTypes;
 
-
-/// Pratt-style parser for the Stella Expression Language.
-///
-/// The parser consumes a list of tokens produced by the [`Lexer`],
-/// and constructs a fully disambiguated [`Expr`] AST using
-/// operator precedence and associativity rules.
-///
-/// Pipeline:
-/// ```text
-///   &str ──Lexer──> Vec<TokenTypes> ──Parser──> Expr ──Evaluator──> Value
-/// ```
-///
-/// This parser supports:
-/// - prefix operators (`NOT`, unary `-`, unary `+`, `NOT EMPTY`)
-/// - infix operators (`+`, `*`, `GT`, `IS NOT EQUAL`, etc.)
-/// - multi-word operators (matched earlier during lexing)
-/// - parentheses for explicit grouping
-pub struct Parser {
+pub struct Parser<'a> {
     tokens: Vec<TokenTypes>,
     pos: usize,
+    reg: &'a FunctionRegistry,
 }
 
-impl Parser {
-    // region: ctor
-
-    /// Creates a new parser from a list of tokens.
-    pub fn new(tokens: Vec<TokenTypes>) -> Self {
-        Self { tokens, pos: 0 }
+impl<'a> Parser<'a> {
+    pub fn new(reg: &'a FunctionRegistry, tokens: Vec<TokenTypes>) -> Self {
+        Self { tokens, pos: 0, reg }
     }
 
-    // endregion
-
-    // region: public API
-
-    /// Parses a complete expression from the token stream.
+    /// Expression entry point.
     ///
-    /// This is the entry point used by callers.
-    /// It uses the Pratt algorithm internally (`parse_prec`).
-    pub fn parse_expression(&mut self) -> Result<Expr, ParseError> {
-        let expr = self.parse_prec(0)?;
+    /// Burayı multi-statement destekler hale getirdik:
+    ///   expr ; expr ; expr  →  Expr::Statements([...])
+    /// Tek ifade varsa direkt o Expr döner.
+    pub fn parse_expression(&mut self) -> Expr {
+        // İlk ifadeyi normal Pratt parser ile al
+        let mut exprs = Vec::new();
+        exprs.push(self.parse_precedence(0));
 
-        // Optional: ensure no trailing tokens remain.
-        // if self.peek().is_some() {
-        //     return Err(ParseError::UnexpectedToken(self.peek().unwrap().clone()));
-        // }
+        // ';' gördükçe yeni ifade parse et
+        while matches!(self.peek(), TokenTypes::Semicolon) {
+            self.advance(); // consume ';'
 
-        Ok(expr)
-    }
-
-    // endregion
-
-    // region: pratt parser core
-
-    /// Pratt-style precedence parser.
-    ///
-    /// `min_prec` ensures correct binding strength so that:
-    /// - higher precedence ops bind tighter
-    /// - unary operators bind before binary ones
-    /// - associativity rules are respected
-    fn parse_prec(&mut self, min_prec: u8) -> Result<Expr, ParseError> {
-        // Parse prefix form: unary, literal, identifier, or (expr).
-        let mut lhs = self.parse_prefix()?;
-
-        // Repeatedly parse binary operations with sufficient precedence.
-        loop {
-            // Look ahead for an operator token.
-            let op_text = match self.peek() {
-                Some(TokenTypes::Operator(op)) => op.clone(),
-                _ => break, // not an operator → done
-            };
-
-            let prec = infix_precedence(&op_text);
-
-            // Stop if precedence is lower than required.
-            if prec < min_prec || prec == 0 {
-                break;
-            }
-
-            self.advance();  // consume operator token
-
-            // Parse right-hand side with increased minimum precedence.
-            let rhs = self.parse_prec(prec + 1)?;
-
-            // Merge node into a BinaryOp expression.
-            lhs = Expr::BinaryOp {
-                left: Box::new(lhs),
-                op: op_text,
-                right: Box::new(rhs),
-            };
+            // Şimdilik trailing ';' desteklemiyoruz:
+            // Yani mutlaka bir sonraki token geçerli bir ifade başlatmalı.
+            exprs.push(self.parse_precedence(0));
         }
 
-        Ok(lhs)
-    }
-
-    /// Parses a prefix expression:
-    /// - unary operator (`NOT`, unary `-`, unary `+`)
-    /// - parenthesized group `( expr )`
-    /// - identifier
-    /// - literal (string or number)
-    fn parse_prefix(&mut self) -> Result<Expr, ParseError> {
-        match self.peek() {
-            // Prefix operators (NOT, NOT EMPTY, unary -, unary +)
-            Some(TokenTypes::Operator(op)) if is_prefix(op) => {
-                // Consume operator.
-                let op = if let Some(TokenTypes::Operator(o)) = self.advance() {
-                    o
-                } else {
-                    unreachable!()
-                };
-
-                let prec = prefix_precedence(&op);
-
-                // Parse expression with correct precedence.
-                let expr = self.parse_prec(prec)?;
-
-                Ok(Expr::UnaryOp {
-                    op,
-                    expr: Box::new(expr),
-                })
-            }
-
-            // Parenthesized group: ( expr )
-            Some(TokenTypes::LParen) => {
-                self.advance();                    // consume '('
-                let expr = self.parse_prec(0)?;    // parse inside group
-
-                match self.advance() {             // must consume ')'
-                    Some(TokenTypes::RParen) => Ok(expr),
-                    other => Err(ParseError::UnexpectedToken(
-                        other.unwrap_or(TokenTypes::LParen),
-                    )),
-                }
-            }
-
-            // Identifier
-            Some(TokenTypes::Ident(_)) => {
-                if let Some(TokenTypes::Ident(name)) = self.advance() {
-                    Ok(Expr::Ident(name))
-                } else {
-                    unreachable!()
-                }
-            }
-
-            // String literal
-            Some(TokenTypes::LiteralString(_)) => {
-                if let Some(TokenTypes::LiteralString(value)) = self.advance() {
-                    Ok(Expr::LiteralString(value))
-                } else {
-                    unreachable!()
-                }
-            }
-
-            // Number literal
-            Some(TokenTypes::LiteralNumber(_)) => {
-                if let Some(TokenTypes::LiteralNumber(value)) = self.advance() {
-                    Ok(Expr::LiteralNumber(value))
-                } else {
-                    unreachable!()
-                }
-            }
-
-            // Unexpected end of input.
-            None => Err(ParseError::UnexpectedEof),
-
-            // Any unexpected token.
-            Some(tok) => Err(ParseError::UnexpectedToken(tok.clone())),
-        }
-    }
-
-    // endregion
-
-    // region: token helpers
-
-    /// Returns the current token without advancing.
-    fn peek(&self) -> Option<&TokenTypes> {
-        self.tokens.get(self.pos)
-    }
-
-    /// Returns the current token and moves the cursor forward.
-    fn advance(&mut self) -> Option<TokenTypes> {
-        if self.pos >= self.tokens.len() {
-            None
+        if exprs.len() == 1 {
+            exprs.pop().unwrap()
         } else {
-            let t = self.tokens[self.pos].clone();
-            self.pos += 1;
-            Some(t)
+            Expr::Statements(exprs)
         }
     }
 
-    // endregion
-}
+    fn parse_precedence(&mut self, min_bp: u8) -> Expr {
+        let mut lhs = self.parse_prefix();
 
-// region: operator rules (embedded precedence table)
+        loop {
+            // ----------------------------------
+            // POSTFIX:   a.b  (field access)
+            // ----------------------------------
+            match self.peek().clone() {
+                TokenTypes::Dot => {
+                    self.advance(); // consume '.'
 
-/// Returns `true` if `op` is a recognized unary prefix operator.
-fn is_prefix(op: &str) -> bool {
-    matches!(
-        op,
-        "NOT"
-            | "NOT EMPTY"
-            | "-"   // unary minus
-            | "+"   // unary plus
-    )
-}
+                    let field = match self.peek().clone() {
+                        TokenTypes::Ident(s) => {
+                            self.advance();
+                            s
+                        }
+                        TokenTypes::LiteralNumber(n) => {
+                            self.advance();
+                            n.to_string()
+                        }
+                        other => panic!("Expected field name after '.', got {:?}", other),
+                    };
 
-/// Precedence of unary prefix operators.
-/// Higher value = binds tighter.
-fn prefix_precedence(op: &str) -> u8 {
-    match op {
-        "NOT" | "NOT EMPTY" | "-" | "+" => 30,
-        _ => 0,
-    }
-}
+                    lhs = Expr::FieldAccess {
+                        object: Box::new(lhs),
+                        field,
+                    };
 
-/// Precedence table for binary infix operators.
-///
-/// This determines how tightly operators bind:
-/// - 25–20: math ops
-/// - 15:    addition/subtraction
-/// - 10:    comparisons
-/// - 5–3:   logical ops
-fn infix_precedence(op: &str) -> u8 {
-    match op {
-        // Math ops
-        "^" => 25,
-        "*" | "/" | "%" => 20,
-        "+" | "-" => 15,
+                    continue;
+                }
 
-        // Comparisons
-        "GT" | "LT" | "GTE" | "LTE"
-        | "EQ" | "NEQ"
-        | "NOT EQ"
-        | "IS EQUAL"
-        | "IS NOT EQUAL"
-        | "NOT GT"
-        | "NOT LT" => 10,
+                _ => {}
+            }
 
-        // Logical ops
-        "AND" => 5,
-        "OR"  => 3,
+            // ----------------------------------
+            // POSTFIX:   <func_call> OF <expr>
+            // ----------------------------------
+            match self.peek().clone() {
+                TokenTypes::Of => {
+                    self.advance();
 
-        _ => 0,
-    }
-}
+                    let rhs = self.parse_precedence(255);
 
-// endregion
-
-
-
-#[cfg(test)]
-mod tests {
-    //! Parser unit tests for the StellaEL Pratt parser.
-    //!
-    //! These tests verify:
-    //! - correct operator precedence
-    //! - correct multi-word operator parsing
-    //! - correct unary operator parsing
-    //! - correct AST construction rules
-    //!
-    //! The goal is to guarantee that the parser forms the exact canonical
-    //! AST tree expected by the evaluator.
-
-    use super::*;
-    use super::super::lexer::Lexer;
-
-    /// Ensures mathematical operator precedence is honored.
-    ///
-    /// Input:
-    /// ```text
-    /// 2 + 3 * 4
-    /// ```
-    ///
-    /// Expected AST shape:
-    /// ```text
-    ///        (+)
-    ///       /   \
-    ///     2     (*)
-    ///          /   \
-    ///         3     4
-    /// ```
-    #[test]
-    fn test_parse_simple_math() {
-        let input = "2 + 3 * 4";
-        let tokens = Lexer::new(input).tokenize();
-        let mut parser = Parser::new(tokens);
-
-        let expr = parser.parse_expression().unwrap();
-
-        match expr {
-            Expr::BinaryOp { op, left, right } => {
-                assert_eq!(op, "+");
-
-                // Right side must be (3 * 4)
-                match *right {
-                    Expr::BinaryOp { op: right_op, .. } => {
-                        assert_eq!(right_op, "*");
+                    match lhs {
+                        Expr::FuncCall { name, params, owned: None } => {
+                            lhs = Expr::FuncCall {
+                                name,
+                                params,
+                                owned: Some(Box::new(rhs)),
+                            };
+                        }
+                        _ => panic!("OF can only be applied to a function call"),
                     }
-                    _ => panic!("Expected right-hand side to be BinaryOp '*'"),
+
+                    continue;
+                }
+                _ => {}
+            }
+
+            // ----------------------------------
+            // INFIX operator
+            // ----------------------------------
+            let token = self.peek().clone();
+            match token {
+                TokenTypes::Ident(raw_op) => {
+                    if let Some(canonical) = self.reg.resolve(&raw_op) {
+                        let func = self.reg.get(canonical).unwrap();
+
+                        if !matches!(func.kind, FunctionKind::Infix) {
+                            break;
+                        }
+
+                        if func.lbp < min_bp {
+                            break;
+                        }
+
+                        self.advance();
+                        let rhs = self.parse_precedence(func.rbp);
+
+                        lhs = Expr::FuncCall {
+                            name: canonical.to_string(),
+                            params: vec![lhs, rhs],
+                            owned: None,
+                        };
+
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+
+            break;
+        }
+
+        // ----------------------------------
+        // ALIAS: expr AS name
+        // ----------------------------------
+        loop {
+            match self.peek() {
+                TokenTypes::As => {
+                    self.advance();
+
+                    let alias = match self.peek().clone() {
+                        TokenTypes::Ident(s) => {
+                            self.advance();
+                            s
+                        }
+                        other => panic!("Expected identifier after AS, got {:?}", other),
+                    };
+
+                    lhs = Expr::Alias {
+                        alias,
+                        expr: Box::new(lhs),
+                    };
+
+                    continue;
                 }
 
-                // Left must be number 2
-                match *left {
-                    Expr::LiteralNumber(n) => assert_eq!(n, 2.0),
-                    _ => panic!("Expected left-hand side to be number 2"),
-                }
+                _ => break,
             }
-            _ => panic!("Expected top-level node to be BinaryOp"),
         }
+        lhs
     }
 
 
-    /// Ensures that multi-word operators such as `"IS NOT EQUAL"` are
-    /// recognized as a **single operator token** and parsed correctly.
-    ///
-    /// Input:
-    /// ```text
-    /// username IS NOT EQUAL STR(john)
-    /// ```
-    ///
-    /// Expected AST:
-    /// ```text
-    /// BinaryOp {
-    ///   left: Ident("username"),
-    ///   op: "IS NOT EQUAL",
-    ///   right: LiteralString("john")
-    /// }
-    /// ```
-    #[test]
-    fn test_parse_multiword() {
-        let input = "username IS NOT EQUAL STR(john)";
-        let tokens = Lexer::new(input).tokenize();
-        let mut parser = Parser::new(tokens);
+    // ============================================================
+    // Prefix parser
+    // ============================================================
+    fn parse_prefix(&mut self) -> Expr {
+        let token = self.peek().clone();
 
-        let expr = parser.parse_expression().unwrap();
-
-        match expr {
-            Expr::BinaryOp { op, left, right } => {
-                assert_eq!(op, "IS NOT EQUAL");
-
-                match *left {
-                    Expr::Ident(ref name) => assert_eq!(name, "username"),
-                    _ => panic!("Left side should be an identifier"),
-                }
-
-                match *right {
-                    Expr::LiteralString(ref s) => assert_eq!(s, "john"),
-                    _ => panic!("Right side should be a string literal"),
-                }
+        match token {
+            // --------------------------
+            // literal number
+            // --------------------------
+            TokenTypes::LiteralNumber(n) => {
+                self.advance();
+                Expr::LiteralNumber(n)
             }
-            _ => panic!("Expected BinaryOp for multi-word operator"),
-        }
-    }
 
+            // --------------------------
+            // literal string
+            // --------------------------
+            TokenTypes::LiteralString(s) => {
+                self.advance();
+                Expr::LiteralString(s)
+            }
 
-    /// Ensures unary operators bind correctly before binary ones.
-    ///
-    /// Input:
-    /// ```text
-    /// -5 + 3
-    /// ```
-    ///
-    /// Expected AST:
-    /// ```text
-    ///       (+)
-    ///      /   \
-    ///   (-)     3
-    ///    |
-    ///    5
-    /// ```
-    #[test]
-    fn test_parse_unary() {
-        let input = "-5 + 3";
-        let tokens = Lexer::new(input).tokenize();
-        let mut parser = Parser::new(tokens);
+            // --------------------------
+            // identifier OR prefix function
+            // --------------------------
+            TokenTypes::Ident(ref name) => {
+                let id = name.clone();
+                self.advance();
 
-        let expr = parser.parse_expression().unwrap();
+                // ------------------------------------------
+                // FUNCTION CALL:    IDENT '(' args ')'
+                // ------------------------------------------
+                if let TokenTypes::LParen = self.peek().clone() {
+                    self.advance(); // consume '('
+                    let mut args = vec![];
 
-        // Top-level must be (+)
-        match expr {
-            Expr::BinaryOp { op, left, right } => {
-                assert_eq!(op, "+");
+                    // boş call:   F()
+                    if let TokenTypes::RParen = self.peek().clone() {
+                        self.advance(); // )
+                    } else {
+                        loop {
+                            // arg olarak tam expression parse ediyoruz
+                            args.push(self.parse_expression());
 
-                // Left must be unary negation of 5
-                match *left {
-                    Expr::UnaryOp { ref op, ref expr } => {
-                        assert_eq!(op, "-");
-
-                        match **expr {
-                            Expr::LiteralNumber(n) => assert_eq!(n, 5.0),
-                            _ => panic!("Unary '-' inner expression must be 5"),
+                            match self.peek().clone() {
+                                TokenTypes::Comma => { self.advance(); }
+                                TokenTypes::RParen => { self.advance(); break; }
+                                other => panic!("Unexpected token in function call args: {:?}", other),
+                            }
                         }
                     }
-                    _ => panic!("Left side must be a UnaryOp '-'"),
+
+                    // Canonical isim varsa resolve et
+                    let fname = if let Some(canonical) = self.reg.resolve(&id) {
+                        canonical.to_string()
+                    } else {
+                        id // tanımsızsa literal function adı
+                    };
+
+                    return Expr::FuncCall {
+                        name: fname,
+                        params: args,
+                        owned: None,
+                    };
                 }
 
-                // Right must be number 3
-                match *right {
-                    Expr::LiteralNumber(n) => assert_eq!(n, 3.0),
-                    _ => panic!("Right side must be number 3"),
+                // ------------------------------------------
+                // Normal IDENT
+                // ------------------------------------------
+                Expr::Ident(id)
+            }
+
+            // --------------------------
+            // array literal: [ ... ]
+            // --------------------------
+            TokenTypes::LBracket => self.parse_array(),
+
+            // --------------------------
+            // object literal: { ... }
+            // --------------------------
+            TokenTypes::LBrace => self.parse_object(),
+
+            // --------------------------
+            // parenthesized group: ( expr )
+            // --------------------------
+            TokenTypes::LParen => {
+                self.advance();
+                // Parantez içinde de multi-statement'e izin veriyorsun:
+                // (a; b; c) → Expr::Statements([...])
+                let expr = self.parse_expression();
+
+                match self.advance() {
+                    Some(TokenTypes::RParen) => expr,
+                    other => panic!("Expected ')', got {:?}", other),
                 }
             }
-            _ => panic!("Expected BinaryOp '+' at root"),
+
+            // --------------------------
+            // invalid prefix
+            // --------------------------
+            t => panic!("Unexpected token in prefix: {:?}", t),
         }
+    }
+
+    // ============================================================
+    // Array parser
+    // ============================================================
+    fn parse_array(&mut self) -> Expr {
+        self.advance(); // consume [
+
+        let mut items = vec![];
+
+        if matches!(self.peek(), TokenTypes::RBracket) {
+            self.advance();
+            return Expr::ArrayLiteral(items);
+        }
+
+        loop {
+            let v = self.parse_expression();
+            items.push(v);
+
+            match self.peek() {
+                TokenTypes::Comma => {
+                    self.advance();
+                }
+                TokenTypes::RBracket => {
+                    self.advance();
+                    break;
+                }
+                t => panic!("Unexpected token in array: {:?}", t),
+            }
+        }
+
+        Expr::ArrayLiteral(items)
+    }
+
+    // ============================================================
+    // Object parser
+    // ============================================================
+    fn parse_object(&mut self) -> Expr {
+        self.advance(); // consume {
+
+        let mut fields = vec![];
+
+        if matches!(self.peek(), TokenTypes::RBrace) {
+            self.advance();
+            return Expr::ObjectLiteral(fields);
+        }
+
+        loop {
+            let key = self.parse_object_key();
+
+            self.expect(TokenTypes::Colon);
+
+            let value = self.parse_expression();
+            fields.push((key, value));
+
+            match self.peek() {
+                TokenTypes::Comma => { self.advance(); }
+                TokenTypes::RBrace => { self.advance(); break; }
+                other => panic!("Unexpected token in object literal: {:?}", other),
+            }
+        }
+
+        Expr::ObjectLiteral(fields)
+    }
+
+    // ============================================================
+    // Object literal key parser
+    // ============================================================
+    fn parse_object_key(&mut self) -> String {
+        match self.peek().clone() {
+            TokenTypes::Ident(s) => {
+                self.advance();
+                s
+            }
+
+            TokenTypes::Pipe => {
+                self.advance(); // consume |
+
+                let mut buf = String::new();
+
+                loop {
+                    match self.advance() {
+                        Some(TokenTypes::Ident(part)) => {
+                            if !buf.is_empty() {
+                                buf.push(' ');
+                            }
+                            buf.push_str(&part);
+                        }
+                        Some(TokenTypes::Pipe) => break, // closing |
+                        other => panic!("Invalid token inside |key|: {:?}", other),
+                    }
+                }
+
+                buf
+            }
+
+            other => panic!("Expected object key, got {:?}", other),
+        }
+    }
+
+    // ============================================================
+    // Helpers
+    // ============================================================
+    fn expect(&mut self, t: TokenTypes) {
+        let got = self.advance();
+        if got != Some(t.clone()) {
+            panic!("Expected {:?}, got {:?}", t, got);
+        }
+    }
+
+    fn peek(&self) -> &TokenTypes {
+        self.tokens.get(self.pos).unwrap()
+    }
+
+    fn advance(&mut self) -> Option<TokenTypes> {
+        let v = self.tokens.get(self.pos).cloned();
+        self.pos += 1;
+        v
     }
 }

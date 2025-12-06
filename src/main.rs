@@ -1,25 +1,58 @@
-﻿use std::collections::HashMap;
-
-use StellaEL::lexer::Lexer;
-use StellaEL::parser::Parser;
-use StellaEL::value::{Context, Value};
-use StellaEL::eval::evaluate;
+﻿use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::fs;
 
 fn main() {
-    let input = r#"(username IS NOT EQUAL STR(jdoe)) AND (age GT 18)"#;
 
-    let mut lexer = Lexer::new(input);
-    let tokens = lexer.tokenize();
-    println!("Tokens: {tokens:#?}");
+    let listener = TcpListener::bind("127.0.0.1:8081").unwrap();
 
-    let mut parser = Parser::new(tokens);
-    let expr = parser.parse_expression().unwrap();
-    println!("AST: {expr:#?}");
+    for stream in listener.incoming() {
+        if let Ok(mut s) = stream {
+            handle(&mut s);
+        }
+    }
+}
 
-    let mut ctx: Context = HashMap::new();
-    ctx.insert("username".into(), Value::Str("kaan".into()));
-    ctx.insert("age".into(), Value::Number(25.0));
+fn handle(stream: &mut TcpStream) {
+    let mut buf = [0; 2048];
+    let _ = stream.read(&mut buf);
+    let req = String::from_utf8_lossy(&buf);
 
-    let result = evaluate(&expr, &ctx);
-    println!("Result: {result:#?}");
+    println!("REQUEST: {}", req.lines().next().unwrap_or(""));
+
+    let path = req.split_whitespace().nth(1).unwrap_or("/");
+    println!("{}", path);
+    let full_path = if path == "/" {
+        "playground/index.html".to_string()
+    } else {
+        format!("playground{}", path)
+    };
+
+
+    if let Ok(bytes) = fs::read(&full_path) {
+        let mime = mime_of(&full_path);
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\n\r\n",
+            mime,
+            bytes.len()
+        );
+        let _ = stream.write(header.as_bytes());
+        let _ = stream.write(&bytes);
+    } else {
+        let body = format!("NOT FOUND: {}", full_path);
+        let res = format!(
+            "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = stream.write(res.as_bytes());
+    }
+}
+
+fn mime_of(p: &str) -> &'static str {
+    if p.ends_with(".html") { "text/html" }
+    else if p.ends_with(".js") { "application/javascript" }
+    else if p.ends_with(".wasm") { "application/wasm" }
+    else if p.ends_with(".css") { "text/css" }
+    else { "application/octet-stream" }
 }
