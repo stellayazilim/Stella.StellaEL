@@ -13,9 +13,20 @@
 //! Failure is a `Result` throughout.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use crate::error::EvalErrorKind;
 use crate::types::{Base, Ty};
+
+/// A string, an array or an object, held so that copying one is free.
+///
+/// Reading a name is the most common thing an expression does, and every read
+/// hands back a value. When these held their contents directly, each read of a
+/// string allocated and each read of an array deep-copied it — so a policy
+/// mentioning `roles` three times copied the whole array three times per
+/// decision. Behind an [`Arc`] a copy is a counter increment, and nothing is
+/// ever mutated in place, so nothing can observe the sharing.
+pub type Shared<T> = Arc<T>;
 
 /// A value produced by evaluating an expression.
 ///
@@ -26,10 +37,10 @@ use crate::types::{Base, Ty};
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
     Number(f64),
-    Str(String),
+    Str(Arc<str>),
     Bool(bool),
-    Array(Vec<Value>),
-    Object(BTreeMap<String, Value>),
+    Array(Arc<[Value]>),
+    Object(Arc<BTreeMap<String, Value>>),
 
     /// An input that was declared optional and not supplied.
     ///
@@ -40,8 +51,18 @@ pub enum Value {
 
 impl Value {
     /// Convenience for building string values.
-    pub fn str(text: impl Into<String>) -> Value {
+    pub fn str(text: impl Into<Arc<str>>) -> Value {
         Value::Str(text.into())
+    }
+
+    /// Convenience for building array values.
+    pub fn array(items: impl Into<Arc<[Value]>>) -> Value {
+        Value::Array(items.into())
+    }
+
+    /// Convenience for building object values.
+    pub fn object(fields: BTreeMap<String, Value>) -> Value {
+        Value::Object(Arc::new(fields))
     }
 
     /// The base kind of this value.
@@ -122,7 +143,7 @@ impl Value {
     pub fn display(&self) -> String {
         match self {
             Value::Number(n) => format_number(*n),
-            Value::Str(s) => s.clone(),
+            Value::Str(s) => s.to_string(),
             Value::Bool(b) => b.to_string(),
             Value::Null => "NULL".to_string(),
             Value::Array(items) => {
@@ -246,8 +267,8 @@ mod tests {
         assert_eq!(Value::Number(1.0).base(), Base::Number);
         assert_eq!(Value::str("x").base(), Base::String);
         assert_eq!(Value::Bool(true).base(), Base::Bool);
-        assert_eq!(Value::Array(vec![]).base(), Base::Array);
-        assert_eq!(Value::Object(BTreeMap::new()).base(), Base::Object);
+        assert_eq!(Value::array(vec![]).base(), Base::Array);
+        assert_eq!(Value::object(BTreeMap::new()).base(), Base::Object);
 
         assert_eq!(Value::Null.ty(), Ty::NULL);
         assert_eq!(Value::Number(1.0).ty(), Ty::NUMBER);
@@ -267,7 +288,7 @@ mod tests {
         assert_eq!(Value::Number(3.5).as_number().unwrap(), 3.5);
         assert_eq!(Value::str("hi").as_str().unwrap(), "hi");
         assert_eq!(Value::Bool(false).as_bool().unwrap(), false);
-        assert_eq!(Value::Array(vec![Value::Number(1.0)]).as_array().unwrap().len(), 1);
+        assert_eq!(Value::array(vec![Value::Number(1.0)]).as_array().unwrap().len(), 1);
     }
 
     /// The message naming which operand went wrong is built separately, so the
@@ -302,14 +323,14 @@ mod tests {
 
     #[test]
     fn collections_compare_structurally_to_any_depth() {
-        let nested = |n: f64| Value::Array(vec![Value::Array(vec![Value::Number(n)])]);
+        let nested = |n: f64| Value::array(vec![Value::array(vec![Value::Number(n)])]);
         assert!(nested(1.0).equals(&nested(1.0)));
         assert!(!nested(1.0).equals(&nested(2.0)));
 
         let object = |v: &str| {
             let mut map = BTreeMap::new();
             map.insert("k".to_string(), Value::str(v));
-            Value::Object(map)
+            Value::object(map)
         };
         assert!(object("a").equals(&object("a")));
         assert!(!object("a").equals(&object("b")));
@@ -325,14 +346,14 @@ mod tests {
 
     #[test]
     fn collections_render_readably() {
-        let value = Value::Array(vec![Value::Number(1.0), Value::str("two")]);
+        let value = Value::array(vec![Value::Number(1.0), Value::str("two")]);
         assert_eq!(value.display(), "[1, two]");
 
         let mut map = BTreeMap::new();
         map.insert("b".to_string(), Value::Number(2.0));
         map.insert("a".to_string(), Value::Number(1.0));
         // Sorted, not insertion-ordered.
-        assert_eq!(Value::Object(map).display(), "{a: 1, b: 2}");
+        assert_eq!(Value::object(map).display(), "{a: 1, b: 2}");
     }
 
     #[test]

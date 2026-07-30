@@ -205,19 +205,67 @@ cargo run
 Serves `playground/` on <http://127.0.0.1:8081>. Build the WebAssembly module
 into `playground/wasm/` first with `wasm-pack build --target web --out-dir playground/wasm`.
 
+## Storing a compiled program
+
+A `Program` is a checked tree plus its schema, and both are plain data, so it
+can be written out and loaded back without ever seeing the source again:
+
+```rust
+let bytes = policy.to_bytes();          // keep in a file, a database, a bundle
+let policy = engine.load_bytes(&bytes)?; // no lexer, no parser
+```
+
+The tree is flattened for this: children become `u32` indices into one node
+array and strings live in a single interned blob. Nodes are written in
+post-order, so a child's index is always lower than its parent's — checking
+that one inequality while scanning proves the graph has no cycles.
+
+Loading treats the bytes as a claim rather than a fact. Every offset and index
+must be in bounds, every string reference must land on character boundaries,
+every node must be reachable at most once — sharing would let n nodes describe
+2ⁿ evaluations — and the tree is type-checked against its schema exactly as a
+parsed one is. The header carries a format version and a fingerprint of the
+function set, so a program compiled against different semantics is refused
+rather than reinterpreted.
+
+Because the tree is what is stored, a policy can also be *authored* as one, by
+an editor that never emits text. `Engine::adopt` is that path.
+
+There is a JSON form too, `to_artifact` / `load_artifact`, for debugging and
+interop. It is readable and about six times slower to load.
+
+## Compiling away what does not depend on the inputs
+
+The evaluator is side-effect free, so any subtree mentioning no name is worked
+out while compiling:
+
+```text
+age GT 60 * 60 * 24              →  age GT 86400
+LEN(STR(administrator)) GT 3     →  TRUE
+TRUE AND active                  →  active
+```
+
+Two rules keep this from changing what a program means. A fold that fails is
+abandoned, so `is_admin OR 10 / 0 GT 1` still compiles and still short-circuits.
+And only a constant on the *left* collapses `AND` or `OR`, because the left
+operand is evaluated first and its failure is the answer — `x AND FALSE` stays
+as written. Turn it off with `Engine::without_folding()`.
+
 ## Performance
 
-Measured on a 10-node policy, release build, single thread:
+Release build, single thread:
 
 ```
 case                 nodes    compile    evaluate
-trivial                  3     1.8 µs       137 ns
-typical policy          10     7.6 µs       512 ns
-with collections        12     7.1 µs       699 ns
+trivial                  3     2.4 µs       112 ns
+typical policy          10     8.9 µs       363 ns
+with collections        12     8.5 µs       430 ns
 ```
 
-Compiling costs roughly fourteen evaluations, which is the whole argument for
-compiling once and caching the result.
+Compiling costs roughly twenty-five evaluations, which is the argument for
+compiling once and keeping the result. Loading a stored program instead of
+compiling one is about three times cheaper again — 5.3 µs against 16.7 µs for a
+19-node policy, or 53 ms against 135 ms for ten thousand of them at startup.
 
 ## Testing
 

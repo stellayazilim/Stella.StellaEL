@@ -90,7 +90,7 @@ impl<'a> Evaluator<'a> {
                 for item in items {
                     values.push(self.eval(item)?);
                 }
-                Ok(Value::Array(values))
+                Ok(Value::Array(values.into()))
             }
 
             ExprKind::Object(fields) => {
@@ -99,7 +99,7 @@ impl<'a> Evaluator<'a> {
                     let evaluated = self.eval(value)?;
                     map.insert(key.clone(), evaluated);
                 }
-                Ok(Value::Object(map))
+                Ok(Value::object(map))
             }
 
             ExprKind::Field { object, field } => {
@@ -224,13 +224,27 @@ impl<'a> Evaluator<'a> {
                 Ok(Value::Bool(bool_operand(&right, "OR", 1, span)?))
             }
 
+            // Every operator takes one or two operands, and those cases build
+            // their arguments on the stack. Reaching for a `Vec` there would
+            // mean one heap allocation per node, on every evaluation.
             Body::Strict(apply) => {
-                let mut values = Vec::with_capacity(args.len());
-                for arg in args {
-                    values.push(self.eval(arg)?);
-                }
+                let result = match args {
+                    [only] => apply(&[self.eval(only)?]),
+                    [left, right] => {
+                        let left = self.eval(left)?;
+                        let right = self.eval(right)?;
+                        apply(&[left, right])
+                    }
+                    many => {
+                        let mut values = Vec::with_capacity(many.len());
+                        for arg in many {
+                            values.push(self.eval(arg)?);
+                        }
+                        apply(&values)
+                    }
+                };
 
-                apply(&values).map_err(|kind| EvalError::new(kind, span))
+                result.map_err(|kind| EvalError::new(kind, span))
             }
         }
     }
@@ -321,9 +335,9 @@ mod tests {
             .with("is_admin", Value::Bool(false))
             .with(
                 "roles",
-                Value::Array(vec![Value::str("editor"), Value::str("viewer")]),
+                Value::array(vec![Value::str("editor"), Value::str("viewer")]),
             )
-            .with("profile", Value::Object(profile))
+            .with("profile", Value::object(profile))
     }
 
     fn run_with(src: &str, inputs: &Inputs) -> Result<Value, EvalError> {

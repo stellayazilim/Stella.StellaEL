@@ -430,7 +430,7 @@ impl From<&Value> for Json {
             Value::Null => Json::Null,
             Value::Bool(b) => Json::Bool(*b),
             Value::Number(n) => Json::Number(*n),
-            Value::Str(s) => Json::String(s.clone()),
+            Value::Str(s) => Json::String(s.to_string()),
             Value::Array(items) => Json::Array(items.iter().map(Json::from).collect()),
             Value::Object(fields) => Json::Object(
                 fields
@@ -449,9 +449,9 @@ impl From<&Json> for Value {
             Json::Null => Value::Null,
             Json::Bool(b) => Value::Bool(*b),
             Json::Number(n) => Value::Number(*n),
-            Json::String(s) => Value::Str(s.clone()),
+            Json::String(s) => Value::str(s.as_str()),
             Json::Array(items) => Value::Array(items.iter().map(Value::from).collect()),
-            Json::Object(fields) => Value::Object(
+            Json::Object(fields) => Value::object(
                 fields
                     .iter()
                     .map(|(k, v)| (k.clone(), Value::from(v)))
@@ -570,7 +570,7 @@ mod tests {
 
     #[test]
     fn values_round_trip_through_json() {
-        let value = Value::Array(vec![
+        let value = Value::array(vec![
             Value::Number(1.0),
             Value::str("two"),
             Value::Bool(true),

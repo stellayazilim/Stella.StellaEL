@@ -65,7 +65,7 @@ impl<'a> Folder<'a> {
             ExprKind::Array(items) => {
                 let (folded, values) = self.fold_all(items);
 
-                let value = values.map(Value::Array);
+                let value = values.map(|items| Value::Array(items.into()));
                 (Expr::new(ExprKind::Array(folded), span), value)
             }
 
@@ -86,7 +86,7 @@ impl<'a> Folder<'a> {
                     folded.push((key.clone(), expr));
                 }
 
-                let value = values.map(Value::Object);
+                let value = values.map(Value::object);
                 (Expr::new(ExprKind::Object(folded), span), value)
             }
 
@@ -387,7 +387,7 @@ mod tests {
             .with("age", Value::Number(25.0))
             .with("active", Value::Bool(true))
             .with("name", Value::str("kerim"))
-            .with("roles", Value::Array(vec![Value::str("editor")]));
+            .with("roles", Value::array(vec![Value::str("editor")]));
 
         for source in [
             "age GT 2 * 9",

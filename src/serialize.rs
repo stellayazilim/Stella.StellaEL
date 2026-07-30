@@ -251,7 +251,7 @@ fn encode(expr: &Expr) -> Json {
         ],
         ExprKind::Str(s) => vec![
             ("k".into(), Json::string("str")),
-            ("v".into(), Json::string(s)),
+            ("v".into(), Json::string(s.as_ref())),
         ],
         ExprKind::Bool(b) => vec![
             ("k".into(), Json::string("bool")),
@@ -366,7 +366,7 @@ fn decode(json: &Json, registry: &FunctionRegistry, depth: usize) -> Result<Expr
             Json::Number(n) => ExprKind::Number(*n),
             _ => return Err(malformed("`num` needs a number")),
         },
-        "str" => ExprKind::Str(text("v")?),
+        "str" => ExprKind::Str(text("v")?.into()),
         "bool" => match value()? {
             Json::Bool(b) => ExprKind::Bool(*b),
             _ => return Err(malformed("`bool` needs a boolean")),

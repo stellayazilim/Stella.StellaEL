@@ -926,7 +926,7 @@ mod tests {
 
     #[test]
     fn membership_uses_structural_equality() {
-        let haystack = Value::Array(vec![Value::str("admin"), Value::str("editor")]);
+        let haystack = Value::array(vec![Value::str("admin"), Value::str("editor")]);
 
         assert_eq!(
             eval_in(&[Value::str("editor"), haystack.clone()]).unwrap(),
@@ -942,14 +942,14 @@ mod tests {
     fn length_counts_characters_not_bytes() {
         assert_eq!(eval_len(&[Value::str("yaş")]).unwrap(), Value::Number(3.0));
         assert_eq!(
-            eval_len(&[Value::Array(vec![Value::Null, Value::Null])]).unwrap(),
+            eval_len(&[Value::array(vec![Value::Null, Value::Null])]).unwrap(),
             Value::Number(2.0)
         );
     }
 
     #[test]
     fn nth_rejects_indexes_that_are_not_whole_positions() {
-        let items = Value::Array(vec![Value::str("a"), Value::str("b")]);
+        let items = Value::array(vec![Value::str("a"), Value::str("b")]);
 
         assert_eq!(
             eval_nth(&[items.clone(), Value::Number(1.0)]).unwrap(),

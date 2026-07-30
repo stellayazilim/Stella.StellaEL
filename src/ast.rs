@@ -18,6 +18,8 @@
 //! visible to the next, which quietly made a compiled program depend on what
 //! had been evaluated before it.
 
+use std::sync::Arc;
+
 use crate::error::Span;
 
 /// A parsed expression together with the source range it came from.
@@ -73,7 +75,10 @@ pub enum ExprKind {
     Number(f64),
 
     /// A string literal, from `STR(...)`.
-    Str(String),
+    ///
+    /// Shared rather than owned, so evaluating the literal hands back a
+    /// counter increment instead of allocating a fresh copy each time.
+    Str(Arc<str>),
 
     /// `TRUE` or `FALSE`.
     Bool(bool),

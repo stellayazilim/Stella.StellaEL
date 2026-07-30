@@ -588,7 +588,7 @@ impl<'a> Reader<'a> {
                 ExprKind::Number(f64::from_bits(bits))
             }
 
-            tag::STR => ExprKind::Str(self.text(node.payload[0], node.payload[1])?.to_string()),
+            tag::STR => ExprKind::Str(self.text(node.payload[0], node.payload[1])?.into()),
 
             tag::BOOL => ExprKind::Bool(node.payload[0] != 0),
 

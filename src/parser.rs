@@ -313,7 +313,7 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Str(s) => {
                 self.advance();
-                Ok(Expr::new(ExprKind::Str(s), token.span))
+                Ok(Expr::new(ExprKind::Str(s.into()), token.span))
             }
             TokenKind::True => {
                 self.advance();
