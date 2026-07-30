@@ -19,9 +19,11 @@
 //! stored program is roughly **half the speed** of compiling the same policy
 //! from source.
 //!
-//! A compact binary encoding would change that, and is the thing to reach for
-//! if startup cost ever justifies it. Until then the reasons to store a program
-//! are the ones that do not depend on speed:
+//! [`crate::binary`] is the form to reach for when that matters: it loads about
+//! three times faster than compiling, and six times faster than this. Use this
+//! one when being able to read and diff the artifact is worth more than the
+//! microseconds — and for the reasons to store a program at all, which do not
+//! depend on speed either way:
 //!
 //! * **Distribution.** Compiled policies can be shipped to servers and to the
 //!   browser as a bundle, without sending source or a compiler.
