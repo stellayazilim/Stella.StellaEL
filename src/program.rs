@@ -70,6 +70,7 @@ impl Default for Limits {
 pub struct Engine {
     registry: Arc<FunctionRegistry>,
     limits: Limits,
+    fold: bool,
 }
 
 impl Engine {
@@ -83,11 +84,22 @@ impl Engine {
         Self {
             registry: Arc::new(registry),
             limits: Limits::default(),
+            fold: true,
         }
     }
 
     pub fn with_limits(mut self, limits: Limits) -> Self {
         self.limits = limits;
+        self
+    }
+
+    /// Keeps every subtree as written, rather than working out the parts that
+    /// do not depend on the inputs.
+    ///
+    /// Folding never changes an answer, so this is for tooling that wants to
+    /// see the expression the author actually wrote.
+    pub fn without_folding(mut self) -> Self {
+        self.fold = false;
         self
     }
 
@@ -147,7 +159,16 @@ impl Engine {
             ));
         }
 
+        // Checking happens before folding, so a diagnostic points at the text
+        // the author wrote rather than at whatever it collapsed into.
         let result_type = check(&expr, &schema, &self.registry)?;
+
+        let expr = if self.fold {
+            crate::fold::fold(&expr, &self.registry)
+        } else {
+            expr
+        };
+        let nodes = if self.fold { expr.node_count() } else { nodes };
 
         Ok(Program {
             source: source.to_string(),

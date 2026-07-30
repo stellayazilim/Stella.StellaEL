@@ -43,9 +43,11 @@
 //! ```
 
 pub mod ast;
+pub mod binary;
 pub mod check;
 pub mod error;
 pub mod eval;
+pub mod fold;
 pub mod function;
 pub mod json;
 pub mod lexer;
