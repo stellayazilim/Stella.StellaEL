@@ -47,6 +47,7 @@ pub mod binary;
 pub mod check;
 pub mod error;
 pub mod eval;
+pub mod ffi;
 pub mod fold;
 pub mod function;
 pub mod json;

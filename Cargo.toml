@@ -22,11 +22,15 @@ wasm-bindgen = "0.2"
 [package.metadata.wasm-pack.profile.release]
 wasm-opt = ["-Oz", "--enable-bulk-memory", "--enable-nontrapping-float-to-int"]
 
-# A policy engine is shipped to browsers, so the release build is tuned for size
-# rather than for the last few percent of speed.
+# Tuned for size: a policy engine is shipped to browsers, and loaded into a
+# host process that has better things to do with its memory.
+#
+# `panic = "abort"` is deliberately absent. The engine is loaded in-process by
+# its host, so a panic that unwound past the boundary would take the host down
+# with it. Unwinding is left on so `ffi` can catch one and report it as an
+# error instead.
 [profile.release]
 opt-level = "z"
 lto = true
 codegen-units = 1
-panic = "abort"
 strip = true
