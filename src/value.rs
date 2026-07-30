@@ -1,201 +1,349 @@
-﻿use std::collections::HashMap;
+//! Runtime values, and the inputs supplied for one evaluation.
+//!
+//! The value type deliberately offers no coercion helpers. The previous
+//! `num()` turned any non-numeric string into `0.0` and any absent value into
+//! `0.0` as well, which meant `age GT 18` always produced an answer — including
+//! for inputs where the honest answer is "this question does not typecheck".
+//! Accessors here return a [`Result`] instead, and the static checker makes
+//! those failures unreachable for a compiled program.
+//!
+//! There is also no `Error` variant. Errors used to be values that flowed
+//! through the tree and coerced to `false` at the end, so an unknown function
+//! or a bad field access silently became a denial rather than a diagnostic.
+//! Failure is a `Result` throughout.
 
-/// Runtime value type for the Stella Expression Language.
+use std::collections::BTreeMap;
+
+use crate::error::EvalErrorKind;
+use crate::types::{Base, Ty};
+
+/// A value produced by evaluating an expression.
 ///
-/// An evaluated expression always resolves into one of these types.
-/// This enum intentionally mirrors a JavaScript-like dynamic value
-/// system, but with **safer and predictable coercion rules**.
-///
-/// Supported types:
-/// - `Number(f64)`  → numeric values
-/// - `Str(String)`  → string values
-/// - `Bool(bool)`   → boolean values
-/// - `Null`         → missing / undefined
-///
-/// Conversion helpers (`num()` and `bool()`) implement the exact
-/// coercion rules used by the evaluator.
-
-
-
-
-#[derive(Debug, Clone)]
+/// Objects use a [`BTreeMap`] so iteration order is the sorted key order rather
+/// than a hash seed. Positional access such as `NTH(0) OF person` then means
+/// the same thing on every run and in every process, which a decidable engine
+/// needs and a `HashMap` cannot promise.
+#[derive(Debug, Clone, PartialEq)]
 pub enum Value {
-    /// Numeric value (`f64`). Used for:
-    /// - math operations (`+ - * / % ^`)
-    /// - numeric comparisons (`GT`, `LT`, …)
-    /// - truthiness (`!= 0`)
     Number(f64),
-
-    /// String value (always UTF-8).
-    ///
-    /// Produced by `STR(...)` or from the evaluation context.
     Str(String),
-
-    /// Boolean (`true` or `false`).
     Bool(bool),
-
-    /// Represents missing, undefined or unbound values.
-    ///
-    /// Useful for:
-    /// - evaluating unknown variables
-    /// - defaulting
-    /// - boolean coercion (always false)
-    Null,
-
     Array(Vec<Value>),
-    Object(HashMap<String, Value>),
-    Error(String)
-}
+    Object(BTreeMap<String, Value>),
 
-/// Variable environment passed into evaluation.
-///
-/// Example:
-/// ```
-/// use std::collections::HashMap;
-/// use StellaEL::value::{Context, Value};
-/// let mut ctx: Context = HashMap::new();
-/// ctx.insert("age".into(), Value::Number(25.0));
-/// ctx.insert("username".into(), Value::Str("kerim".into()));
-/// ```
-pub type Context = HashMap<String, Value>;
+    /// An input that was declared optional and not supplied.
+    ///
+    /// Only reachable for names the schema marks optional; a missing *required*
+    /// input is [`EvalErrorKind::MissingInput`], not `Null`.
+    Null,
+}
 
 impl Value {
-    /// Converts this value into a numeric (`f64`) representation.
-    ///
-    /// Conversion rules:
-    ///
-    /// - `Number(n)`           → `n`
-    /// - `Str("3.14")`         → parsed value, or `0.0` on failure
-    /// - `Str("hello")`        → `0.0`
-    /// - `Bool(true)`          → `1.0`
-    /// - `Bool(false)`         → `0.0`
-    /// - `Null`                → `0.0`
-    ///
-    /// These rules match typical DSL expectations: non-numeric strings
-    /// collapse to zero, booleans behave as 1/0.
-    pub fn num(&self) -> f64 {
+    /// Convenience for building string values.
+    pub fn str(text: impl Into<String>) -> Value {
+        Value::Str(text.into())
+    }
+
+    /// The base kind of this value.
+    pub fn base(&self) -> Base {
         match self {
-            Value::Number(n) => *n,
-            Value::Bool(b) => if *b { 1.0 } else { 0.0 },
-            Value::Str(_) => f64::NAN,
-            Value::Array(arr) => arr.len() as f64,
-            Value::Object(map) => map.len() as f64,
-            Value::Error(_) => f64::NAN,
-            Value::Null => 0.0, // <-- EKLENDİ
+            Value::Number(_) => Base::Number,
+            Value::Str(_) => Base::String,
+            Value::Bool(_) => Base::Bool,
+            Value::Array(_) => Base::Array,
+            Value::Object(_) => Base::Object,
+            Value::Null => Base::Unknown,
         }
     }
 
-
-    /// Converts this value into a boolean (`bool`) representation.
-    ///
-    /// Conversion rules:
-    ///
-    /// - `Bool(b)`             → `b`
-    /// - `Number(n)`           → `n != 0.0`
-    /// - `Str(s)`              → `!s.is_empty()`
-    /// - `Null`                → `false`
-    ///
-    /// These semantics closely match many expression languages
-    /// (truthiness rules: empty string → false, non-zero number → true).
-    pub fn bool(&self) -> bool {
+    /// The static type this value would have.
+    pub fn ty(&self) -> Ty {
         match self {
-            Value::Bool(b) => *b,
-            Value::Number(n) => *n != 0.0,
-            Value::Str(s) => !s.is_empty(),
-            Value::Array(arr) => !arr.is_empty(),
-            Value::Object(map) => !map.is_empty(),
-            Value::Error(_) => false,
-            Value::Null => false, // <-- EKLENDİ
+            Value::Null => Ty::NULL,
+            other => Ty::of(other.base()),
         }
     }
 
+    pub fn is_null(&self) -> bool {
+        matches!(self, Value::Null)
+    }
 
-    /// Strict equality comparison.
+    /// The number in this value, or the type that was found instead.
     ///
-    /// Rules:
+    /// The failure carries only the type, not a message. Describing *which*
+    /// operand went wrong costs a string, and these accessors sit on the hot
+    /// path of every arithmetic and comparison operator — so the description is
+    /// built by the caller, and only once something has actually gone wrong.
+    pub fn as_number(&self) -> Result<f64, Ty> {
+        match self {
+            Value::Number(n) => Ok(*n),
+            other => Err(other.ty()),
+        }
+    }
+
+    pub fn as_str(&self) -> Result<&str, Ty> {
+        match self {
+            Value::Str(s) => Ok(s),
+            other => Err(other.ty()),
+        }
+    }
+
+    pub fn as_bool(&self) -> Result<bool, Ty> {
+        match self {
+            Value::Bool(b) => Ok(*b),
+            other => Err(other.ty()),
+        }
+    }
+
+    pub fn as_array(&self) -> Result<&[Value], Ty> {
+        match self {
+            Value::Array(items) => Ok(items),
+            other => Err(other.ty()),
+        }
+    }
+
+    pub fn as_object(&self) -> Result<&BTreeMap<String, Value>, Ty> {
+        match self {
+            Value::Object(fields) => Ok(fields),
+            other => Err(other.ty()),
+        }
+    }
+
+    /// Structural equality, with no cross-type comparison.
     ///
-    /// - Number == Number      → numeric equality
-    /// - Str == Str            → string equality
-    /// - Bool == Bool          → boolean equality
-    /// - *Different types*     → always `false`
-    ///
-    /// This is intentionally strict — no cross-type coercion.
+    /// `STR(25)` and `25` are not equal; that comparison is rejected by the
+    /// checker before it can be asked. Arrays compare element-wise and objects
+    /// key-wise, both to any depth.
     pub fn equals(&self, other: &Value) -> bool {
-        match (self, other) {
-            (Value::Number(a), Value::Number(b)) => a == b,
-            (Value::Str(a),    Value::Str(b))    => a == b,
-            (Value::Bool(a),   Value::Bool(b))   => a == b,
-
-            // null == null
-            (Value::Null, Value::Null) => true,
-
-            // error == anything => false
-            (Value::Error(_), _) => false,
-            (_, Value::Error(_)) => false,
-
-            // deep array compare
-            (Value::Array(a), Value::Array(b)) => {
-                if a.len() != b.len() {
-                    return false;
-                }
-                for (x, y) in a.iter().zip(b) {
-                    if !x.equals(y) {
-                        return false;
-                    }
-                }
-                true
-            }
-
-            // deep object compare (unordered)
-            (Value::Object(a), Value::Object(b)) => {
-                if a.len() != b.len() {
-                    return false;
-                }
-
-                for (k, v1) in a.iter() {
-                    match b.get(k) {
-                        Some(v2) => {
-                            if !v1.equals(v2) {
-                                return false;
-                            }
-                        }
-                        None => return false,
-                    }
-                }
-
-                true
-            }
-
-            // other -> false
-            _ => false,
-        }
+        self == other
     }
 
-
-    pub fn is_truthy(&self) -> bool {
+    /// A short rendering for diagnostics and for the playground.
+    pub fn display(&self) -> String {
         match self {
-            Value::Null => false,
-            Value::Bool(b) => *b,
-            Value::Number(n) => *n != 0.0,
-            Value::Str(s) => !s.is_empty(),
-            Value::Array(arr) => !arr.is_empty(),
-            Value::Object(map) => !map.is_empty(),
-            Value::Error(_) => false, // veya error propagate edebilirsin
-        }
-    }
-    pub fn to_string_value(&self) -> String {
-        match self {
+            Value::Number(n) => format_number(*n),
             Value::Str(s) => s.clone(),
-            Value::Number(n) => n.to_string(),
             Value::Bool(b) => b.to_string(),
-            Value::Array(_) => "<array>".into(),
-            Value::Object(_) => "<object>".into(),
-            Value::Error(msg) => format!("<error: {msg}>"),
-            Value::Null => "null".into(), // <-- EKLENDİ
+            Value::Null => "NULL".to_string(),
+            Value::Array(items) => {
+                let inner: Vec<String> = items.iter().map(Value::display).collect();
+                format!("[{}]", inner.join(", "))
+            }
+            Value::Object(fields) => {
+                let inner: Vec<String> = fields
+                    .iter()
+                    .map(|(k, v)| format!("{k}: {}", v.display()))
+                    .collect();
+                format!("{{{}}}", inner.join(", "))
+            }
         }
     }
 
 }
 
+/// Builds the diagnostic for an operand that had the wrong type.
+///
+/// Called only on the failing path, which is why the accessors above hand back
+/// a bare [`Ty`] rather than a finished message.
+pub fn mismatch(what: impl Into<String>, expected: impl Into<String>, found: Ty) -> EvalErrorKind {
+    EvalErrorKind::TypeMismatch {
+        what: what.into(),
+        expected: expected.into(),
+        found: found.to_string(),
+    }
+}
 
+impl std::fmt::Display for Value {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.display())
+    }
+}
 
+/// Renders a float the way an expression author wrote it: `25` rather than
+/// `25.0`, but `3.14` unchanged.
+fn format_number(n: f64) -> String {
+    if n.is_finite() && n.fract() == 0.0 && n.abs() < 1e15 {
+        format!("{}", n as i64)
+    } else {
+        format!("{n}")
+    }
+}
+
+/// The values supplied for one evaluation.
+///
+/// Separate from the schema: the schema says what a program *may* read, this
+/// says what it is being given *now*. Nothing here is carried over between
+/// evaluations, which is what keeps a compiled program a pure function of its
+/// inputs.
+///
+/// ```
+/// use stellael::value::{Inputs, Value};
+///
+/// let inputs = Inputs::new()
+///     .with("age", Value::Number(25.0))
+///     .with("username", Value::str("kerim"));
+///
+/// assert_eq!(inputs.get("age"), Some(&Value::Number(25.0)));
+/// assert_eq!(inputs.get("nope"), None);
+/// ```
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Inputs {
+    values: BTreeMap<String, Value>,
+}
+
+impl Inputs {
+    pub fn new() -> Self {
+        Self {
+            values: BTreeMap::new(),
+        }
+    }
+
+    /// Binds a name, replacing any previous binding. Chainable.
+    pub fn with(mut self, name: impl Into<String>, value: Value) -> Self {
+        self.values.insert(name.into(), value);
+        self
+    }
+
+    pub fn insert(&mut self, name: impl Into<String>, value: Value) -> Option<Value> {
+        self.values.insert(name.into(), value)
+    }
+
+    pub fn get(&self, name: &str) -> Option<&Value> {
+        self.values.get(name)
+    }
+
+    pub fn contains(&self, name: &str) -> bool {
+        self.values.contains_key(name)
+    }
+
+    pub fn len(&self) -> usize {
+        self.values.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.values.is_empty()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &Value)> {
+        self.values.iter().map(|(k, v)| (k.as_str(), v))
+    }
+}
+
+impl FromIterator<(String, Value)> for Inputs {
+    fn from_iter<T: IntoIterator<Item = (String, Value)>>(iter: T) -> Self {
+        Self {
+            values: iter.into_iter().collect(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base_and_type_report_what_the_value_is() {
+        assert_eq!(Value::Number(1.0).base(), Base::Number);
+        assert_eq!(Value::str("x").base(), Base::String);
+        assert_eq!(Value::Bool(true).base(), Base::Bool);
+        assert_eq!(Value::Array(vec![]).base(), Base::Array);
+        assert_eq!(Value::Object(BTreeMap::new()).base(), Base::Object);
+
+        assert_eq!(Value::Null.ty(), Ty::NULL);
+        assert_eq!(Value::Number(1.0).ty(), Ty::NUMBER);
+    }
+
+    /// The whole point of dropping `num()`: a non-numeric value reports what it
+    /// actually is instead of quietly becoming `0.0`.
+    #[test]
+    fn accessors_report_the_type_found_instead_of_coercing() {
+        assert_eq!(Value::str("abc").as_number(), Err(Ty::STRING));
+        assert_eq!(Value::Null.as_number(), Err(Ty::NULL));
+        assert_eq!(Value::Bool(true).as_number(), Err(Ty::BOOL));
+    }
+
+    #[test]
+    fn accessors_return_the_value_when_the_type_matches() {
+        assert_eq!(Value::Number(3.5).as_number().unwrap(), 3.5);
+        assert_eq!(Value::str("hi").as_str().unwrap(), "hi");
+        assert_eq!(Value::Bool(false).as_bool().unwrap(), false);
+        assert_eq!(Value::Array(vec![Value::Number(1.0)]).as_array().unwrap().len(), 1);
+    }
+
+    /// The message naming which operand went wrong is built separately, so the
+    /// success path never pays for a string it does not use.
+    #[test]
+    fn the_diagnostic_is_built_only_from_a_failure() {
+        let found = Value::str("abc").as_number().unwrap_err();
+
+        assert_eq!(
+            mismatch("the left operand of `GT`", "Number", found),
+            EvalErrorKind::TypeMismatch {
+                what: "the left operand of `GT`".into(),
+                expected: "Number".into(),
+                found: "String".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn equality_never_crosses_types() {
+        assert!(!Value::Number(25.0).equals(&Value::str("25")));
+        assert!(!Value::Number(1.0).equals(&Value::Bool(true)));
+        assert!(!Value::Null.equals(&Value::Number(0.0)));
+    }
+
+    /// An absent value equals another absent value. The old implementation fell
+    /// through to `false` here, so `missing IS NOT EQUAL missing` was `true`.
+    #[test]
+    fn null_equals_null() {
+        assert!(Value::Null.equals(&Value::Null));
+    }
+
+    #[test]
+    fn collections_compare_structurally_to_any_depth() {
+        let nested = |n: f64| Value::Array(vec![Value::Array(vec![Value::Number(n)])]);
+        assert!(nested(1.0).equals(&nested(1.0)));
+        assert!(!nested(1.0).equals(&nested(2.0)));
+
+        let object = |v: &str| {
+            let mut map = BTreeMap::new();
+            map.insert("k".to_string(), Value::str(v));
+            Value::Object(map)
+        };
+        assert!(object("a").equals(&object("a")));
+        assert!(!object("a").equals(&object("b")));
+    }
+
+    #[test]
+    fn whole_numbers_render_without_a_trailing_zero() {
+        assert_eq!(Value::Number(25.0).display(), "25");
+        assert_eq!(Value::Number(-3.0).display(), "-3");
+        assert_eq!(Value::Number(3.14).display(), "3.14");
+        assert_eq!(Value::Null.display(), "NULL");
+    }
+
+    #[test]
+    fn collections_render_readably() {
+        let value = Value::Array(vec![Value::Number(1.0), Value::str("two")]);
+        assert_eq!(value.display(), "[1, two]");
+
+        let mut map = BTreeMap::new();
+        map.insert("b".to_string(), Value::Number(2.0));
+        map.insert("a".to_string(), Value::Number(1.0));
+        // Sorted, not insertion-ordered.
+        assert_eq!(Value::Object(map).display(), "{a: 1, b: 2}");
+    }
+
+    #[test]
+    fn inputs_bind_and_read_back() {
+        let inputs = Inputs::new()
+            .with("age", Value::Number(25.0))
+            .with("name", Value::str("kerim"));
+
+        assert_eq!(inputs.len(), 2);
+        assert_eq!(inputs.get("age"), Some(&Value::Number(25.0)));
+        assert!(inputs.contains("name"));
+        assert!(!inputs.contains("nope"));
+    }
+}

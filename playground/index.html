@@ -1,112 +1,270 @@
-﻿<!DOCTYPE html>
+<!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>StellaEL Playground</title>
 
-    <script type="module">
-        import { codeToHtml } from "https://esm.sh/shiki@1.14.1";
-
-        window.highlightCode = async function () {
-            const code = document.getElementById("input").value;
-
-            const html = await codeToHtml(code, {
-                lang: "txt",
-                theme: "github-dark"
-            });
-
-            document.getElementById("highlight").innerHTML = html;
-        };
-    </script>
-
     <style>
+        :root {
+            --bg: #16181d;
+            --panel: #1d2027;
+            --line: #2b303a;
+            --text: #d7dae0;
+            --muted: #8a919e;
+            --accent: #4c8dff;
+            --ok: #4ec9a0;
+            --bad: #ff6b6b;
+        }
+
+        * { box-sizing: border-box; }
+
         body {
-            background: #1e1e1e;
-            color: #ddd;
-            font-family: Consolas, monospace;
             margin: 0;
+            background: var(--bg);
+            color: var(--text);
+            font: 14px/1.55 ui-monospace, Consolas, "SF Mono", monospace;
         }
-        #container {
+
+        header {
             display: flex;
-            height: 100vh;
+            align-items: baseline;
+            gap: 12px;
+            padding: 14px 20px;
+            border-bottom: 1px solid var(--line);
         }
-        #input {
-            width: 50%;
-            background: #111;
-            color: #eee;
-            border: none;
+
+        header h1 { font-size: 15px; margin: 0; font-weight: 600; }
+        header span { color: var(--muted); font-size: 12px; }
+
+        main {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 1px;
+            background: var(--line);
+            min-height: calc(100vh - 53px);
+        }
+
+        @media (max-width: 860px) {
+            main { grid-template-columns: 1fr; }
+        }
+
+        section {
+            background: var(--bg);
+            padding: 16px 20px;
+            min-width: 0;
+        }
+
+        label {
+            display: block;
+            color: var(--muted);
+            font-size: 11px;
+            letter-spacing: .08em;
+            text-transform: uppercase;
+            margin-bottom: 6px;
+        }
+
+        textarea {
+            width: 100%;
+            background: var(--panel);
+            color: var(--text);
+            border: 1px solid var(--line);
+            border-radius: 6px;
+            padding: 10px 12px;
+            font: inherit;
+            resize: vertical;
             outline: none;
-            padding: 16px;
-            font-size: 16px;
-            resize: none;
         }
-        #right {
-            width: 50%;
-            background: #181818;
-            padding: 16px;
-            overflow-y: auto;
-        }
-        #run {
-            position: absolute;
-            top: 12px;
-            right: 12px;
-            padding: 8px 16px;
-            background: #3a86ff;
-            color: white;
-            border: none;
-            border-radius: 4px;
+
+        textarea:focus { border-color: var(--accent); }
+
+        button {
+            margin-top: 12px;
+            padding: 8px 18px;
+            background: var(--accent);
+            color: #fff;
+            border: 0;
+            border-radius: 6px;
+            font: inherit;
+            font-weight: 600;
             cursor: pointer;
         }
-        #result {
-            margin-top: 20px;
+
+        button:disabled { opacity: .5; cursor: default; }
+
+        pre {
+            background: var(--panel);
+            border: 1px solid var(--line);
+            border-left: 3px solid var(--line);
+            border-radius: 6px;
             padding: 12px;
-            background: #202020;
-            border-left: 4px solid #3a86ff;
+            margin: 0 0 14px;
             white-space: pre-wrap;
-            font-size: 15px;
+            word-break: break-word;
+        }
+
+        pre.ok { border-left-color: var(--ok); }
+        pre.bad { border-left-color: var(--bad); }
+
+        .caret { color: var(--bad); }
+        .hint { color: var(--muted); font-size: 12px; margin-top: 14px; }
+        .hint code { color: var(--text); }
+        .examples { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+
+        .examples button {
+            margin: 0;
+            padding: 4px 10px;
+            font-size: 12px;
+            font-weight: 400;
+            background: var(--panel);
+            border: 1px solid var(--line);
+            color: var(--muted);
         }
     </style>
 </head>
 
 <body>
 
-<button id="run">Run</button>
+<header>
+    <h1>StellaEL</h1>
+    <span>compiled once, evaluated against the inputs below</span>
+</header>
 
-<div id="container">
-    <textarea id="input" oninput="highlightCode()">
-        5 AS x; x GT 3 AND {name: STR("Jdoe"), city: "IST"}.name EQ STR("Jdoe")
-    </textarea>
+<main>
+    <section>
+        <label for="source">Expression</label>
+        <textarea id="source" rows="6" spellcheck="false"></textarea>
 
-    <div id="right">
-        <h3>Syntax Highlight</h3>
-        <div id="highlight"></div>
+        <label for="inputs" style="margin-top:16px">Inputs (JSON — also declares the schema)</label>
+        <textarea id="inputs" rows="9" spellcheck="false"></textarea>
 
-        <h3>Result</h3>
-        <div id="result">Waiting...</div>
-    </div>
-</div>
+        <button id="run" disabled>Run</button>
+
+        <div class="examples" id="examples"></div>
+
+        <p class="hint">
+            Each supplied name is declared with the type of its value; a name
+            given as <code>null</code> is declared optional. An undeclared name
+            is a compile error, not an empty value.
+        </p>
+    </section>
+
+    <section>
+        <label>Result</label>
+        <pre id="result">Loading the engine…</pre>
+
+        <label>Raw response</label>
+        <pre id="raw">—</pre>
+    </section>
+</main>
 
 <script type="module">
-    import init, { exec_wasm } from "./wasm/stellael.js";
+    import init, { stella_evaluate } from "./wasm/stellael.js";
 
+    const sourceBox = document.getElementById("source");
+    const inputsBox = document.getElementById("inputs");
+    const runButton = document.getElementById("run");
+    const resultBox = document.getElementById("result");
+    const rawBox = document.getElementById("raw");
+
+    const EXAMPLES = [
+        {
+            label: "policy",
+            source: "username IS NOT EQUAL STR(admin) AND age GT 18",
+            inputs: { age: 25, username: "kerim" },
+        },
+        {
+            label: "absence",
+            source: "department NOT EMPTY",
+            inputs: { department: null },
+        },
+        {
+            label: "collections",
+            source: "STR(editor) IN roles AND LEN(roles) GT 1",
+            inputs: { roles: ["editor", "viewer"] },
+        },
+        {
+            label: "aliases",
+            source: "LEN(roles) AS count; count GT 0 AND count LT 10",
+            inputs: { roles: ["editor"] },
+        },
+        {
+            label: "a typo",
+            source: "departement IS NOT EQUAL STR(guest)",
+            inputs: { department: "sales" },
+        },
+        {
+            label: "a type error",
+            source: "username GT 18",
+            inputs: { username: "kerim" },
+        },
+    ];
+
+    function load(example) {
+        sourceBox.value = example.source;
+        inputsBox.value = JSON.stringify(example.inputs, null, 2);
+        run();
+    }
+
+    for (const example of EXAMPLES) {
+        const button = document.createElement("button");
+        button.textContent = example.label;
+        button.onclick = () => load(example);
+        document.getElementById("examples").append(button);
+    }
+
+    /// Points at the column an error came from, the way a compiler would.
+    function caretLine(source, line, column) {
+        const text = source.split("\n")[line - 1] ?? "";
+        return `${text}\n${" ".repeat(Math.max(0, column - 1))}^`;
+    }
+
+    function run() {
+        const source = sourceBox.value.trim();
+
+        let response;
+        try {
+            response = JSON.parse(stella_evaluate(source, inputsBox.value));
+        } catch (err) {
+            resultBox.className = "bad";
+            resultBox.textContent = String(err);
+            return;
+        }
+
+        rawBox.textContent = JSON.stringify(response, null, 2);
+
+        if (response.ok) {
+            resultBox.className = "ok";
+            resultBox.textContent =
+                `${JSON.stringify(response.value)}\n\ntype: ${response.type}`;
+            return;
+        }
+
+        const error = response.error;
+        resultBox.className = "bad";
+        resultBox.textContent = error.line
+            ? `${error.message}\n\n${caretLine(source, error.line, error.column)}`
+            : error.message;
+    }
+
+    runButton.onclick = run;
+
+    sourceBox.addEventListener("keydown", (event) => {
+        if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) run();
+    });
 
     try {
-        await init(); // WASM yükleniyor
-    } catch (e) { console.log("wasm yuklenemedi")}
-
-    document.getElementById("run").onclick = () => {
-        const expr = document.getElementById("input").value.trim();
-
-        try {
-            const output = exec_wasm(expr);
-            document.getElementById("result").innerText = output;
-        } catch (err) {
-            document.getElementById("result").innerText = "Runtime Error:\n" + err;
-        }
-    };
-
-    // İlk highlight
-    highlightCode();
+        await init();
+        runButton.disabled = false;
+        load(EXAMPLES[0]);
+    } catch (err) {
+        resultBox.className = "bad";
+        resultBox.textContent =
+            "The engine could not be loaded.\n\n" +
+            "Build it first:\n" +
+            "  wasm-pack build --target web --out-dir playground/wasm\n\n" +
+            String(err);
+    }
 </script>
 
 </body>
