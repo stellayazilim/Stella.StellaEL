@@ -37,7 +37,7 @@ use crate::function::FunctionRegistry;
 use crate::lexer::tokenize;
 use crate::parser::Parser;
 use crate::types::{Base, Schema, Ty};
-use crate::value::{mismatch, Inputs, Value};
+use crate::value::{mismatch, Bindings, Inputs, Row, Value};
 
 /// Bounds on how large and how deep a program may be.
 ///
@@ -163,6 +163,10 @@ impl Engine {
         // the author wrote rather than at whatever it collapsed into.
         let result_type = check(&expr, &schema, &self.registry)?;
 
+        // Names become positions once the checker has confirmed them, so
+        // evaluation indexes a slice instead of searching a map.
+        let expr = crate::resolve::resolve(&expr, &schema);
+
         let expr = if self.fold {
             crate::fold::fold(&expr, &self.registry)
         } else {
@@ -229,6 +233,35 @@ impl Program {
         Evaluator::new(&self.schema, &self.registry, inputs)
             .with_max_depth(self.max_depth.saturating_add(1))
             .eval(&self.expr)
+    }
+
+    /// Evaluates against values supplied in schema slot order.
+    ///
+    /// The fast path: no names are built, and every read is a slice index.
+    /// Use [`Program::row`] to get a correctly sized row to fill in.
+    pub fn evaluate_row(&self, row: &Row) -> Result<Value, EvalError> {
+        Evaluator::over(&self.schema, &self.registry, Bindings::Positional(row))
+            .with_max_depth(self.max_depth.saturating_add(1))
+            .eval(&self.expr)
+    }
+
+    /// Decides from values supplied in schema slot order.
+    pub fn decide_row(&self, row: &Row) -> Result<bool, EvalError> {
+        let value = self.evaluate_row(row)?;
+
+        value.as_bool().map_err(|found| {
+            EvalError::new(mismatch("the policy result", "Bool", found), self.expr.span)
+        })
+    }
+
+    /// An empty row with one slot per declared input.
+    pub fn row(&self) -> Row {
+        Row::new(self.schema.len())
+    }
+
+    /// The slot a declared name reads from, for a host filling in a row.
+    pub fn slot(&self, name: &str) -> Option<u32> {
+        self.schema.slot(name)
     }
 
     /// Evaluates and requires a boolean answer.

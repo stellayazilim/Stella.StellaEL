@@ -709,7 +709,7 @@ mod tests {
             ExprKind::Str(s) => format!("\"{s}\""),
             ExprKind::Bool(b) => b.to_string(),
             ExprKind::Null => "NULL".to_string(),
-            ExprKind::Ident(name) => name.clone(),
+            ExprKind::Ident(name) | ExprKind::Input { name, .. } => name.clone(),
             ExprKind::Array(items) => {
                 format!("[{}]", items.iter().map(render).collect::<Vec<_>>().join(" "))
             }

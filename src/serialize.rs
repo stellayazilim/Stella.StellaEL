@@ -260,7 +260,7 @@ fn encode(expr: &Expr) -> Json {
             ("v".into(), Json::Bool(*b)),
         ],
         ExprKind::Null => vec![("k".into(), Json::string("null"))],
-        ExprKind::Ident(name) => vec![
+        ExprKind::Ident(name) | ExprKind::Input { name, .. } => vec![
             ("k".into(), Json::string("id")),
             ("v".into(), Json::string(name)),
         ],

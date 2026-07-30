@@ -233,7 +233,7 @@ impl Encoder {
 
             ExprKind::Null => node.tag = tag::NULL,
 
-            ExprKind::Ident(name) => {
+            ExprKind::Ident(name) | ExprKind::Input { name, .. } => {
                 node.tag = tag::IDENT;
                 let (offset, length) = self.intern(name);
                 node.payload[0] = offset;

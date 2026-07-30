@@ -60,7 +60,7 @@ impl<'a> Folder<'a> {
             ExprKind::Null => (expr.clone(), Some(Value::Null)),
 
             // A name is the one thing that is never known yet.
-            ExprKind::Ident(_) => (expr.clone(), None),
+            ExprKind::Ident(_) | ExprKind::Input { .. } => (expr.clone(), None),
 
             ExprKind::Array(items) => {
                 let (folded, values) = self.fold_all(items);
@@ -244,7 +244,10 @@ impl<'a> Folder<'a> {
 /// the inputs.
 fn mentions_a_name(expr: &Expr) -> bool {
     match &expr.kind {
-        ExprKind::Ident(_) | ExprKind::Alias { .. } | ExprKind::Sequence(_) => true,
+        ExprKind::Ident(_)
+        | ExprKind::Input { .. }
+        | ExprKind::Alias { .. }
+        | ExprKind::Sequence(_) => true,
         _ => expr.children().any(mentions_a_name),
     }
 }
@@ -278,7 +281,7 @@ mod tests {
             ExprKind::Str(s) => format!("\"{s}\""),
             ExprKind::Bool(b) => b.to_string(),
             ExprKind::Null => "NULL".to_string(),
-            ExprKind::Ident(name) => name.clone(),
+            ExprKind::Ident(name) | ExprKind::Input { name, .. } => name.clone(),
             ExprKind::Array(items) => format!(
                 "[{}]",
                 items.iter().map(render).collect::<Vec<_>>().join(" ")

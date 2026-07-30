@@ -18,7 +18,7 @@
 //! element and field types are [`Base::Unknown`] and are checked when they are
 //! actually used rather than guessed at now.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 use crate::error::{CompileError, CompileErrorKind, Span};
 
@@ -154,13 +154,13 @@ impl std::fmt::Display for Ty {
 /// ```
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Schema {
-    entries: HashMap<String, Ty>,
+    entries: BTreeMap<String, Ty>,
 }
 
 impl Schema {
     pub fn new() -> Self {
         Self {
-            entries: HashMap::new(),
+            entries: BTreeMap::new(),
         }
     }
 
@@ -175,6 +175,27 @@ impl Schema {
     pub fn optional(mut self, name: impl Into<String>, base: Base) -> Self {
         self.entries.insert(name.into(), Ty::optional(base));
         self
+    }
+
+    /// The position of `name` among the declared inputs.
+    ///
+    /// Declarations are held in sorted order, so a name's slot depends only on
+    /// the set of names and not on the order they were declared in. That is
+    /// what lets a host hand its values over positionally — the expensive part
+    /// of a decision is otherwise rebuilding a map of names on every call.
+    pub fn slot(&self, name: &str) -> Option<u32> {
+        self.entries
+            .keys()
+            .position(|declared| declared == name)
+            .map(|index| index as u32)
+    }
+
+    /// The name and type at `slot`.
+    pub fn at(&self, slot: u32) -> Option<(&str, Ty)> {
+        self.entries
+            .iter()
+            .nth(slot as usize)
+            .map(|(name, ty)| (name.as_str(), *ty))
     }
 
     /// Declares an input, refusing to overwrite an existing name.
@@ -217,12 +238,12 @@ impl Schema {
         self.entries.is_empty()
     }
 
-    /// Every declared name, in no particular order.
+    /// Every declared name, in slot order.
     pub fn names(&self) -> impl Iterator<Item = &str> {
         self.entries.keys().map(|s| s.as_str())
     }
 
-    /// Every declared name and type, in no particular order.
+    /// Every declared name and type, in slot order.
     pub fn iter(&self) -> impl Iterator<Item = (&str, Ty)> {
         self.entries.iter().map(|(k, v)| (k.as_str(), *v))
     }

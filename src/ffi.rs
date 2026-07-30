@@ -47,7 +47,7 @@ use std::ptr;
 use crate::error::CompileError;
 use crate::program::{Engine, Limits, Program};
 use crate::types::{Base, Schema, Ty};
-use crate::value::{Inputs, Value};
+use crate::value::{Inputs, Row, Value};
 
 /// How a call ended.
 ///
@@ -421,6 +421,85 @@ pub extern "C" fn stella_evaluate_batch(
     })
 }
 
+/// Evaluates a program against values supplied in schema slot order.
+///
+/// The fast path, and the one a host on a decision path should use. `values`
+/// is a count followed by that many encoded values, with no names: the program
+/// resolved every name it reads to a position while compiling, so the names
+/// would only be built to be looked up once and thrown away. Ask
+/// [`stella_program_slot`] where each declared input goes.
+///
+/// Measured against the named form on a five-input policy, this is where the
+/// cost of a decision actually moves — passing a map of names costs about twice
+/// what evaluating the policy does.
+#[no_mangle]
+pub extern "C" fn stella_evaluate_row(
+    program: *const Program,
+    values: *const u8,
+    values_len: usize,
+    out_value: *mut StellaBuffer,
+    out_error: *mut StellaBuffer,
+) -> Status {
+    guard(|| {
+        let Some(program) = (unsafe { program.as_ref() }) else {
+            return Status::BadArgument;
+        };
+
+        let Some(bytes) = (unsafe { borrow(values, values_len) }) else {
+            return Status::BadArgument;
+        };
+        let Ok(row) = encoding::decode_row(bytes) else {
+            return Status::BadEncoding;
+        };
+
+        match program.evaluate_row(&row) {
+            Ok(value) => {
+                let mut encoded = Vec::new();
+                encoding::encode_value(&value, &mut encoded);
+                unsafe { deliver(out_value, encoded) };
+                Status::Ok
+            }
+            Err(error) => {
+                unsafe { deliver_error(out_error, error.render(program.source())) };
+                Status::EvaluateFailed
+            }
+        }
+    })
+}
+
+/// The slot a declared input reads from.
+///
+/// Returns `-1` when the name is not declared. A host resolves each of its
+/// fields once, at startup, and then fills rows by position.
+#[no_mangle]
+pub extern "C" fn stella_program_slot(
+    program: *const Program,
+    name: *const u8,
+    name_len: usize,
+) -> i32 {
+    let found = catch_unwind(|| {
+        let (Some(program), Some(name)) = (unsafe { program.as_ref() }, unsafe {
+            borrow_str(name, name_len)
+        }) else {
+            return -1;
+        };
+
+        program.slot(name).map_or(-1, |slot| slot as i32)
+    });
+
+    found.unwrap_or(-1)
+}
+
+/// How many slots a program's schema has.
+#[no_mangle]
+pub extern "C" fn stella_program_width(program: *const Program) -> i32 {
+    catch_unwind(|| match unsafe { program.as_ref() } {
+        Some(program) => program.schema().len() as i32,
+        None => -1,
+    })
+    .unwrap_or(-1)
+}
+
 /// Releases a buffer the engine produced.
 #[no_mangle]
 pub extern "C" fn stella_buffer_free(buffer: *mut StellaBuffer) {
@@ -455,6 +534,7 @@ pub extern "C" fn stella_buffer_free(buffer: *mut StellaBuffer) {
 ///                5 array    count:u32 value*
 ///                6 object   count:u32 (len:u32 bytes value)*
 ///
+///   row     := count:u32 value*
 ///   inputs  := count:u32 (len:u32 name value)*
 ///   batch   := count:u32 inputs*
 ///   schema  := count:u32 (len:u32 name base:u8 nullable:u8)*
@@ -618,6 +698,35 @@ pub mod encoding {
                 Err(BadEncoding)
             }
         }
+    }
+
+    /// Encodes a row, for a host writing this side by hand.
+    pub fn encode_row(row: &Row, out: &mut Vec<u8>) {
+        out.extend_from_slice(&(row.width() as u32).to_le_bytes());
+
+        for slot in 0..row.width() as u32 {
+            encode_value(row.get(slot).unwrap_or(&Value::Null), out);
+        }
+    }
+
+    pub fn decode_row(bytes: &[u8]) -> Result<Row, BadEncoding> {
+        let mut reader = Reader { bytes, at: 0 };
+
+        // The count is a claim about the bytes that follow. Every value takes
+        // at least one byte, so a hostile width cannot become an allocation.
+        let width = reader.u32()? as usize;
+        if width > reader.bytes.len().saturating_sub(reader.at) {
+            return Err(BadEncoding);
+        }
+
+        let mut row = Row::new(width);
+        for slot in 0..width {
+            let value = reader.value(0)?;
+            row.set(slot as u32, value);
+        }
+
+        reader.done()?;
+        Ok(row)
     }
 
     pub fn decode_inputs(bytes: &[u8]) -> Result<Inputs, BadEncoding> {
@@ -1077,6 +1186,135 @@ mod tests {
         assert!(take(&mut error).contains("nests deeper than 4"));
 
         stella_engine_free(engine);
+    }
+
+    /// The positional path has to answer exactly what the named one does.
+    #[test]
+    fn a_row_decides_the_same_way_as_named_inputs() {
+        let host = Host::new();
+        let program = host.compile(POLICY, &schema()).unwrap();
+
+        for (age, gender, expected) in [(25.0, "m", true), (25.0, "f", false), (12.0, "m", false)] {
+            let named = inputs(age, gender);
+            let row = Row::from_inputs(&schema(), &named);
+
+            let mut encoded = Vec::new();
+            encode_row(&row, &mut encoded);
+
+            let mut value = StellaBuffer::empty();
+            let mut error = StellaBuffer::empty();
+            assert_eq!(
+                stella_evaluate_row(program, encoded.as_ptr(), encoded.len(), &mut value, &mut error),
+                Status::Ok
+            );
+
+            let bytes = take_bytes(&mut value);
+            assert_eq!(decode_value_for_test(&bytes), Value::Bool(expected));
+
+            // And the same answer through the named path.
+            assert_eq!(
+                host.evaluate(program, &named).unwrap(),
+                Value::Bool(expected)
+            );
+        }
+
+        stella_program_free(program);
+    }
+
+    /// A host resolves its field names to slots once, then fills rows by
+    /// position — which is the point of the whole arrangement.
+    #[test]
+    fn slots_are_readable_through_the_boundary() {
+        let host = Host::new();
+        let program = host.compile(POLICY, &schema()).unwrap();
+
+        assert_eq!(stella_program_width(program), 3);
+
+        let slot = |name: &str| stella_program_slot(program, name.as_ptr(), name.len());
+
+        // Sorted order: AGE, DEPARTMENT, GENDER.
+        assert_eq!(slot("AGE"), 0);
+        assert_eq!(slot("DEPARTMENT"), 1);
+        assert_eq!(slot("GENDER"), 2);
+        assert_eq!(slot("NOPE"), -1);
+
+        assert_eq!(stella_program_slot(ptr::null(), "AGE".as_ptr(), 3), -1);
+        assert_eq!(stella_program_width(ptr::null()), -1);
+
+        stella_program_free(program);
+    }
+
+    /// An unset slot is absent, which a required input refuses and an optional
+    /// one accepts.
+    #[test]
+    fn an_unset_slot_reads_as_absent() {
+        let host = Host::new();
+        let program = host.compile("DEPARTMENT IS NULL", &schema()).unwrap();
+
+        let mut encoded = Vec::new();
+        encode_row(&Row::new(3), &mut encoded);
+
+        let mut value = StellaBuffer::empty();
+        let mut error = StellaBuffer::empty();
+        assert_eq!(
+            stella_evaluate_row(program, encoded.as_ptr(), encoded.len(), &mut value, &mut error),
+            Status::Ok
+        );
+        assert_eq!(decode_value_for_test(&take_bytes(&mut value)), Value::Bool(true));
+
+        stella_program_free(program);
+
+        // A required input, though, is missing rather than absent.
+        let program = host.compile(POLICY, &schema()).unwrap();
+        let mut value = StellaBuffer::empty();
+        let mut error = StellaBuffer::empty();
+        assert_eq!(
+            stella_evaluate_row(program, encoded.as_ptr(), encoded.len(), &mut value, &mut error),
+            Status::EvaluateFailed
+        );
+        assert!(take(&mut error).contains("was not supplied"));
+
+        stella_program_free(program);
+    }
+
+    #[test]
+    fn a_truncated_or_hostile_row_is_refused() {
+        let host = Host::new();
+        let program = host.compile(POLICY, &schema()).unwrap();
+
+        let mut encoded = Vec::new();
+        encode_row(&Row::from_inputs(&schema(), &inputs(25.0, "m")), &mut encoded);
+
+        for cut in 0..encoded.len() {
+            let mut value = StellaBuffer::empty();
+            let mut error = StellaBuffer::empty();
+
+            assert_eq!(
+                stella_evaluate_row(program, encoded.as_ptr(), cut, &mut value, &mut error),
+                Status::BadEncoding,
+                "a {cut}-byte row should be refused"
+            );
+
+            stella_buffer_free(&mut value);
+            stella_buffer_free(&mut error);
+        }
+
+        // A width larger than the bytes behind it is a claim, not a fact.
+        assert_eq!(decode_row(&u32::MAX.to_le_bytes()), Err(BadEncoding));
+
+        stella_program_free(program);
+    }
+
+    #[test]
+    fn rows_survive_the_encoding() {
+        let row = Row::new(3)
+            .with(0, Value::Number(25.0))
+            .with(2, Value::str("m"));
+
+        let mut encoded = Vec::new();
+        encode_row(&row, &mut encoded);
+
+        assert_eq!(decode_row(&encoded).unwrap(), row);
     }
 
     #[test]

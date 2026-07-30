@@ -54,7 +54,8 @@ impl Expr {
             | ExprKind::Str(_)
             | ExprKind::Bool(_)
             | ExprKind::Null
-            | ExprKind::Ident(_) => Vec::new(),
+            | ExprKind::Ident(_)
+            | ExprKind::Input { .. } => Vec::new(),
 
             ExprKind::Array(items) => items.iter().collect(),
             ExprKind::Object(fields) => fields.iter().map(|(_, value)| value).collect(),
@@ -86,8 +87,18 @@ pub enum ExprKind {
     /// The `NULL` literal.
     Null,
 
-    /// A name, resolved against the schema and any aliases in scope.
+    /// A name, before it has been resolved.
+    ///
+    /// What the parser produces, and what an alias stays as — an alias is
+    /// looked up in a scope the evaluator owns, which has no fixed positions.
     Ident(String),
+
+    /// A schema input, resolved to its position.
+    ///
+    /// Produced by [`crate::resolve`] once the checker has confirmed the name
+    /// is declared. Reading one is a slice index rather than a map lookup, and
+    /// the name is kept only so diagnostics can still say which input it was.
+    Input { name: String, slot: u32 },
 
     /// `[a, b, c]`.
     Array(Vec<Expr>),
@@ -125,7 +136,7 @@ impl ExprKind {
             ExprKind::Str(_) => "a string",
             ExprKind::Bool(_) => "a boolean",
             ExprKind::Null => "NULL",
-            ExprKind::Ident(_) => "a name",
+            ExprKind::Ident(_) | ExprKind::Input { .. } => "a name",
             ExprKind::Array(_) => "an array",
             ExprKind::Object(_) => "an object",
             ExprKind::Field { .. } => "a field access",

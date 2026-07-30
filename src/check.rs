@@ -52,7 +52,9 @@ impl<'a> Checker<'a> {
             ExprKind::Bool(_) => Ok(Ty::BOOL),
             ExprKind::Null => Ok(Ty::NULL),
 
-            ExprKind::Ident(name) => self.check_ident(name, expr),
+            ExprKind::Ident(name) | ExprKind::Input { name, .. } => {
+                self.check_ident(name, expr)
+            }
             ExprKind::Array(items) => self.check_array(items),
             ExprKind::Object(fields) => self.check_object(fields),
             ExprKind::Field { object, field } => self.check_field(object, field, expr),

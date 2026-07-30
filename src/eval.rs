@@ -20,7 +20,7 @@ use crate::ast::{Expr, ExprKind};
 use crate::error::{EvalError, EvalErrorKind, Span};
 use crate::function::{Body, FunctionRegistry};
 use crate::types::{Base, Schema};
-use crate::value::{mismatch, Inputs, Value};
+use crate::value::{mismatch, Bindings, Inputs, Row, Value};
 
 /// How deeply evaluation may recurse.
 ///
@@ -32,7 +32,7 @@ pub const DEFAULT_MAX_DEPTH: usize = 128;
 pub struct Evaluator<'a> {
     schema: &'a Schema,
     registry: &'a FunctionRegistry,
-    inputs: &'a Inputs,
+    bindings: Bindings<'a>,
 
     /// Names bound by `AS`, innermost scope last.
     scopes: Vec<BTreeMap<String, Value>>,
@@ -43,10 +43,19 @@ pub struct Evaluator<'a> {
 
 impl<'a> Evaluator<'a> {
     pub fn new(schema: &'a Schema, registry: &'a FunctionRegistry, inputs: &'a Inputs) -> Self {
+        Self::over(schema, registry, Bindings::Named(inputs))
+    }
+
+    /// An evaluator over values supplied in either form.
+    pub fn over(
+        schema: &'a Schema,
+        registry: &'a FunctionRegistry,
+        bindings: Bindings<'a>,
+    ) -> Self {
         Self {
             schema,
             registry,
-            inputs,
+            bindings,
             scopes: Vec::new(),
             depth: 0,
             max_depth: DEFAULT_MAX_DEPTH,
@@ -83,7 +92,8 @@ impl<'a> Evaluator<'a> {
             ExprKind::Bool(b) => Ok(Value::Bool(*b)),
             ExprKind::Null => Ok(Value::Null),
 
-            ExprKind::Ident(name) => self.resolve(name, expr.span),
+            ExprKind::Ident(name) => self.read(name, None, expr.span),
+            ExprKind::Input { name, slot } => self.read(name, Some(*slot), expr.span),
 
             ExprKind::Array(items) => {
                 let mut values = Vec::with_capacity(items.len());
@@ -143,16 +153,21 @@ impl<'a> Evaluator<'a> {
     ///
     /// A declared name that was not supplied is an error unless the schema
     /// marks it optional, in which case it is absent rather than missing.
-    fn resolve(&self, name: &str, span: Span) -> Result<Value, EvalError> {
-        for scope in self.scopes.iter().rev() {
-            if let Some(value) = scope.get(name) {
-                return Ok(value.clone());
+    fn read(&self, name: &str, slot: Option<u32>, span: Span) -> Result<Value, EvalError> {
+        // An alias shadows nothing — the checker refuses a name that is both —
+        // so a resolved slot means this cannot be one, and the scope walk is
+        // skipped entirely.
+        if slot.is_none() {
+            for scope in self.scopes.iter().rev() {
+                if let Some(value) = scope.get(name) {
+                    return Ok(value.clone());
+                }
             }
         }
 
         let declared = self.schema.lookup(name);
 
-        match self.inputs.get(name) {
+        match self.bindings.read(slot, name) {
             Some(Value::Null) | None => match declared {
                 Some(ty) if ty.nullable => Ok(Value::Null),
                 _ => Err(EvalError::new(
@@ -297,7 +312,7 @@ fn select(owner: &Value, field: &str) -> Result<Value, EvalErrorKind> {
     }
 }
 
-/// Evaluates `expr` against `inputs`.
+/// Evaluates `expr` against named values.
 pub fn evaluate(
     expr: &Expr,
     schema: &Schema,
@@ -305,6 +320,16 @@ pub fn evaluate(
     inputs: &Inputs,
 ) -> Result<Value, EvalError> {
     Evaluator::new(schema, registry, inputs).eval(expr)
+}
+
+/// Evaluates `expr` against values supplied in schema order.
+pub fn evaluate_row(
+    expr: &Expr,
+    schema: &Schema,
+    registry: &FunctionRegistry,
+    row: &Row,
+) -> Result<Value, EvalError> {
+    Evaluator::over(schema, registry, Bindings::Positional(row)).eval(expr)
 }
 
 #[cfg(test)]

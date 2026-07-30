@@ -258,6 +258,117 @@ impl FromIterator<(String, Value)> for Inputs {
     }
 }
 
+/// The values for one evaluation, in schema slot order.
+///
+/// [`Inputs`] is the convenient form: name a value, read it back by name. This
+/// is the fast one. A compiled program has already resolved each name it reads
+/// to a position, so evaluation indexes a slice instead of searching a map —
+/// and a host filling one in never builds the names at all.
+///
+/// It is the difference between a decision that costs its evaluation and one
+/// that costs twice that in rebuilding a map of strings it was about to throw
+/// away.
+///
+/// A slot left unset reads as absent, which is an error for a required input
+/// and `NULL` for an optional one — the same rule a missing name follows.
+///
+/// ```
+/// use stellael::{Base, Engine, Row, Schema, Value};
+///
+/// let engine = Engine::new();
+/// let schema = Schema::new()
+///     .required("age", Base::Number)
+///     .required("username", Base::String);
+///
+/// let policy = engine.compile_predicate("age GT 18", schema)?;
+///
+/// // Slots follow the schema's sorted order: age is 0, username is 1.
+/// let mut row = policy.row();
+/// row.set(0, Value::Number(25.0));
+/// row.set(1, Value::str("kerim"));
+///
+/// assert!(policy.decide_row(&row)?);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Row {
+    values: Vec<Value>,
+}
+
+impl Row {
+    /// A row with `width` slots, all absent.
+    pub fn new(width: usize) -> Self {
+        Self {
+            values: vec![Value::Null; width],
+        }
+    }
+
+    /// Puts a value in a slot. Out-of-range slots are ignored, so a host that
+    /// is one release ahead of its schema does not panic.
+    pub fn set(&mut self, slot: u32, value: Value) {
+        if let Some(existing) = self.values.get_mut(slot as usize) {
+            *existing = value;
+        }
+    }
+
+    /// Chainable form of [`Row::set`].
+    pub fn with(mut self, slot: u32, value: Value) -> Self {
+        self.set(slot, value);
+        self
+    }
+
+    pub fn get(&self, slot: u32) -> Option<&Value> {
+        self.values.get(slot as usize)
+    }
+
+    pub fn width(&self) -> usize {
+        self.values.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.values.is_empty()
+    }
+
+    /// Builds a row from named values, for a caller holding [`Inputs`].
+    ///
+    /// A name the schema does not declare is dropped; the checker has already
+    /// refused any program that could read one.
+    pub fn from_inputs(schema: &crate::types::Schema, inputs: &Inputs) -> Self {
+        let mut row = Row::new(schema.len());
+
+        for (slot, (name, _)) in schema.iter().enumerate() {
+            if let Some(value) = inputs.get(name) {
+                row.set(slot as u32, value.clone());
+            }
+        }
+
+        row
+    }
+}
+
+/// Where an evaluation reads its values from.
+///
+/// Both forms exist because they are good at different things: naming a value
+/// is how a person writes one, and indexing a slot is how a machine should read
+/// one. The program decides which it needs when a name is resolved, so nothing
+/// downstream has to care.
+#[derive(Debug, Clone, Copy)]
+pub enum Bindings<'a> {
+    Named(&'a Inputs),
+    Positional(&'a Row),
+}
+
+impl<'a> Bindings<'a> {
+    /// The value in `slot`, or by `name` when the bindings are named.
+    pub fn read(&self, slot: Option<u32>, name: &str) -> Option<&'a Value> {
+        match (self, slot) {
+            (Bindings::Positional(row), Some(slot)) => row.get(slot),
+            (Bindings::Positional(_), None) => None,
+            (Bindings::Named(inputs), _) => inputs.get(name),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
