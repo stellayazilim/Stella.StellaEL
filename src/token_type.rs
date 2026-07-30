@@ -1,109 +1,135 @@
-﻿
+//! Tokens produced by the lexer.
+//!
+//! A token carries a [`Span`] so that every later phase — parsing, type
+//! checking, evaluation — can point at the exact source text responsible for
+//! a diagnostic.
+//!
+//! Two things are worth knowing about how tokens are shaped here:
+//!
+//! * **Identifiers keep their original casing.** The lexer used to uppercase
+//!   every word, which meant a host that bound `age` could never be read by an
+//!   expression, and `yaş` came back as `YAş`.
+//!
+//! * **Operators are resolved during lexing, not after.** A word that names a
+//!   registered operator becomes [`TokenKind::Operator`] holding the operator's
+//!   *canonical* name, so `IS NOT EQUAL`, `NOT EQ` and `NEQ` all arrive at the
+//!   parser as the single token `NEQ`. Multi-word forms are matched by maximal
+//!   munch against the registry, and only ever at whole-word boundaries — which
+//!   is what stops `order` from lexing as `OR` followed by `der`.
 
-/// Tokens produced by the StellaEL lexer.
-///
-/// These are the atomic units the parser consumes to build an [`Expr`] AST.
-///
-/// The lexer normalizes and groups input text into meaningful categories such as:
-///
-/// - identifiers
-/// - numbers
-/// - string literals (`STR(...)`)
-/// - operators (including multi-word operators like `"IS NOT EQUAL"`)
-/// - punctuation
-///
-/// Tokenization is case-insensitive for operators but preserves the identifier text.
+use crate::error::Span;
+
+/// A lexed token together with the source range it came from.
 #[derive(Debug, Clone, PartialEq)]
-pub enum TokenTypes {
-    /// Identifier token.
-    ///
-    /// Represents variable names such as:
-    ///
-    /// ```text
-    /// username
-    /// age
-    /// price_with_tax
-    /// discountRate
-    /// ```
-    ///
-    /// Identifiers resolve to runtime values through the evaluation context.
+pub struct Token {
+    pub kind: TokenKind,
+    pub span: Span,
+}
+
+impl Token {
+    pub fn new(kind: TokenKind, span: Span) -> Self {
+        Self { kind, span }
+    }
+}
+
+/// The atomic units the parser consumes.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TokenKind {
+    /// A name to be resolved against the input schema, an alias, or a
+    /// function. Original casing is preserved.
     Ident(String),
 
-    /// Function identifier (future use).
+    /// A registered operator, stored under its canonical name.
     ///
-    /// Reserved for optional function calls or built-ins.
-    ///
-    /// Unlike `Ident`, these are meant to represent callable expressions,
-    /// such as:
+    /// The lexer has already collapsed aliases and multi-word spellings:
     ///
     /// ```text
-    /// LEN
-    /// LOWER
-    /// JSON
+    /// IS NOT EQUAL  ─┐
+    /// NOT EQ        ─┼─→  Operator("NEQ")
+    /// NEQ           ─┘
     /// ```
-    ///
-    /// Currently unused, but kept for future growth (built-in function system).
-    FuncIdent(String),
-
-    /// String literal, always produced from `STR(...)`.
-    ///
-    /// The lexer captures **everything inside the parentheses exactly as-is**,
-    /// without escaping or trimming:
-    ///
-    /// ```text
-    /// STR(john doe)       → LiteralString("john doe")
-    /// STR(a(b)c)          → LiteralString("a(b)c")
-    /// STR(  spaced  )     → LiteralString("  spaced  ")
-    /// ```
-    ///
-    /// Nested parentheses are supported.
-    LiteralString(String),
-
-    /// Operator token.
-    ///
-    /// Operator strings may consist of:
-    /// - a single keyword: `"GT"`, `"LT"`, `"EQ"`, `"AND"`, `"+"`, `"-"`
-    /// - **multi-word operators**: `"IS NOT EQUAL"`, `"NOT LT"`, `"NOT EMPTY"`
-    ///
-    /// Multi-word operators are matched using **maximal munch** ordering so:
-    ///
-    /// ```text
-    /// IS NOT EQUAL
-    /// ```
-    ///
-    /// is recognized as one operator and **not** split into `"IS"`, `"NOT"`, `"EQUAL"`.
     Operator(String),
 
-    /// Numeric literal.
-    ///
-    /// Stored as `f64`. The lexer supports:
-    ///
-    /// ```text
-    /// 2
-    /// 3.14
-    /// 1e5
-    /// 2.5e-3
-    /// .5
-    /// ```
-    ///
-    /// Unary minus is *not* encoded here — it becomes a `UnaryOp` node in the AST.
-    LiteralNumber(f64),
+    /// Numeric literal. Always `f64`; `2`, `3.14`, `1e5` and `2.5E-10` all
+    /// land here.
+    Number(f64),
 
-    /// Opening parenthesis `(`.
+    /// String literal from `STR(...)`.
     ///
-    /// Used for grouping and explicit precedence control.
+    /// Everything between the parentheses is taken verbatim — no escapes, no
+    /// trimming — and nested parentheses are balanced, so `STR(a(b)c)` is the
+    /// five characters `a(b)c`.
+    Str(String),
+
+    /// The `TRUE` keyword.
+    True,
+
+    /// The `FALSE` keyword.
+    False,
+
+    /// The `NULL` keyword.
+    Null,
+
+    /// `AS`, introducing an alias: `expr AS name`.
+    As,
+
+    /// `OF`, applying a call to an owner: `NTH(2) OF items`.
+    Of,
+
     LParen,
-
-    /// Closing parenthesis `)`.
     RParen,
+    LBracket,
+    RBracket,
+    LBrace,
+    RBrace,
 
-    /// Comma `,`.
-    ///
-    /// Currently included for potential future features such as:
-    /// - function arguments
-    /// - tuple literals
-    /// - array literals
-    ///
-    /// Not used by the parser yet, but safe to have in the token stream.
     Comma,
+    Colon,
+    Semicolon,
+    Dot,
+
+    /// `|`, delimiting an object key that contains spaces: `|first name|`.
+    Pipe,
+
+    /// End of input. Always the final token, so the parser can report a
+    /// position for "unexpected end of input" instead of running off the end.
+    Eof,
+}
+
+impl TokenKind {
+    /// A short human-readable description, used in parser diagnostics.
+    ///
+    /// Reads naturally after "unexpected" and "expected": *unexpected `)`*,
+    /// *unexpected end of input*, *unexpected identifier `age`*.
+    pub fn describe(&self) -> String {
+        match self {
+            TokenKind::Ident(name) => format!("identifier `{name}`"),
+            TokenKind::Operator(op) => format!("operator `{op}`"),
+            TokenKind::Number(n) => format!("number `{n}`"),
+            TokenKind::Str(_) => "string literal".to_string(),
+            TokenKind::True => "`TRUE`".to_string(),
+            TokenKind::False => "`FALSE`".to_string(),
+            TokenKind::Null => "`NULL`".to_string(),
+            TokenKind::As => "`AS`".to_string(),
+            TokenKind::Of => "`OF`".to_string(),
+            TokenKind::LParen => "`(`".to_string(),
+            TokenKind::RParen => "`)`".to_string(),
+            TokenKind::LBracket => "`[`".to_string(),
+            TokenKind::RBracket => "`]`".to_string(),
+            TokenKind::LBrace => "`{`".to_string(),
+            TokenKind::RBrace => "`}`".to_string(),
+            TokenKind::Comma => "`,`".to_string(),
+            TokenKind::Colon => "`:`".to_string(),
+            TokenKind::Semicolon => "`;`".to_string(),
+            TokenKind::Dot => "`.`".to_string(),
+            TokenKind::Pipe => "`|`".to_string(),
+            TokenKind::Eof => "end of input".to_string(),
+        }
+    }
+
+    /// Whether this token can never continue an expression, and therefore
+    /// marks a clean stopping point for the parser.
+    pub fn is_eof(&self) -> bool {
+        matches!(self, TokenKind::Eof)
+    }
 }

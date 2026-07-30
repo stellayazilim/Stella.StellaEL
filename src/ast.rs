@@ -1,147 +1,212 @@
-﻿use crate::token_type::TokenTypes;
+//! The abstract syntax tree.
+//!
+//! Every operator is a call. `age GT 18`, `NOT active`, `email NOT EMPTY` and
+//! `LEN(name)` all become [`ExprKind::Call`], differing only in how they were
+//! written. The parser resolves the spelling to a canonical name while
+//! building the node, so nothing downstream has to know that `IS NOT EQUAL`
+//! and `NEQ` are the same operator.
+//!
+//! Every node carries a [`Span`], so a diagnostic from the type checker or the
+//! evaluator can point at the text responsible rather than at the expression
+//! as a whole.
+//!
+//! # Aliases and sequences
+//!
+//! `5 AS x; x GT 3` binds a name for the rest of the sequence. Binding happens
+//! in a scope the evaluator owns, not in the caller's inputs. When aliases
+//! wrote into the caller's map, a value bound by one evaluation was still
+//! visible to the next, which quietly made a compiled program depend on what
+//! had been evaluated before it.
 
-/// Abstract Syntax Tree (AST) for a parsed StellaEL expression.
-///
-/// This is the high-level, language-agnostic representation of an input string.
-/// The pipeline is:
-///
-/// ```text
-///  &str  ──Lexer──>  Vec<TokenTypes>  ──Parser──>  Expr  ──Evaluator──>  Value
-/// ```
-///
-/// The evaluator only needs to work with this enum; it does not care about
-/// the original source layout (whitespace, exact casing, etc.).
-#[derive(Debug, Clone)]
-pub enum Expr {
-    /// Variable / identifier reference.
-    ///
-    /// Examples:
-    /// - `username`
-    /// - `age`
-    /// - `price_with_tax`
-    ///
-    /// At evaluation time this is resolved against a [`Context`] by name.
-    Ident(String),
+use std::sync::Arc;
 
-    /// String literal produced by `STR(...)`.
-    ///
-    /// All characters between `STR(` and the matching `)` are taken **as-is**
-    /// (including spaces), e.g.:
-    ///
-    /// ```text
-    /// STR(john doe)        → LiteralString("john doe")
-    /// STR(a(b)c)           → LiteralString("a(b)c")
-    /// STR({"k": "v"})      → LiteralString("{\"k\": \"v\"}")
-    /// ```
-    LiteralString(String),
+use crate::error::Span;
 
-    /// Numeric literal (always stored as `f64`).
-    ///
-    /// Supported input formats include:
-    ///
-    /// ```text
-    /// 2        → 2.0
-    /// 3.14     → 3.14
-    /// 1e5      → 100000.0
-    /// 1.5e-2   → 0.015
-    /// ```
-    ///
-    /// The unary `-` is represented as a separate [`UnaryOp`] node, not
-    /// baked into this value (i.e. `-5` parses as `UnaryOp { op: "-", expr: LiteralNumber(5.0) }`).
-    LiteralNumber(f64),
-
-    /// Unary operator application.
-    ///
-    /// Examples:
-    ///
-    /// ```text
-    /// NOT username
-    /// -age
-    /// NOT EMPTY email
-    /// ```
-    ///
-    /// The `op` field holds the operator text exactly as it was tokenized
-    /// (e.g. `"NOT"`, `"-"`, `"NOT EMPTY"`).
-    UnaryOp {
-        /// Operator token text (e.g. `"NOT"`, `"-"`, `"NOT EMPTY"`).
-        op: String,
-
-        /// Expression the operator is applied to.
-        expr: Box<Expr>,
-    },
-
-    /// Binary operator application: `left OP right`.
-    ///
-    /// Examples:
-    ///
-    /// ```text
-    /// username IS NOT EQUAL STR(jdoe)
-    /// (2 + 3) * 4
-    /// age GT 18
-    /// price NOT LT 100
-    /// ```
-    ///
-    /// The parser has already applied precedence and associativity rules,
-    /// so this tree is fully disambiguated:
-    ///
-    /// ```text
-    /// 2 + 3 * 4
-    /// ```
-    ///
-    /// becomes:
-    ///
-    /// ```text
-    /// BinaryOp {
-    ///     left:  LiteralNumber(2.0),
-    ///     op:    "+",
-    ///     right: BinaryOp {
-    ///         left:  LiteralNumber(3.0),
-    ///         op:    "*",
-    ///         right: LiteralNumber(4.0),
-    ///     }
-    /// }
-    /// ```
-    BinaryOp {
-        /// Left-hand side operand.
-        left: Box<Expr>,
-
-        /// Operator token text (e.g. `"GT"`, `"IS NOT EQUAL"`, `"+"`).
-        ///
-        /// This is kept as a string so that:
-        /// - the lexer/parser stay simple
-        /// - the evaluator can dispatch on a small set of known operators
-        /// - new operators can be added without changing the AST shape.
-        op: String,
-
-        /// Right-hand side operand.
-        right: Box<Expr>,
-    },
+/// A parsed expression together with the source range it came from.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Expr {
+    pub kind: ExprKind,
+    pub span: Span,
 }
 
-/// Errors that can occur while parsing a token stream into an [`Expr`].
-///
-/// The parser is intentionally minimal and fails fast; it does not attempt
-/// advanced error recovery or diagnostics (yet).
-#[derive(Debug, Clone)]
-pub enum ParseError {
-    /// The input ended before a complete expression could be parsed.
-    ///
-    /// Example:
-    /// ```text
-    /// 1 +
-    ///   ^─ EOF here
-    /// ```
-    UnexpectedEof,
+impl Expr {
+    pub fn new(kind: ExprKind, span: Span) -> Self {
+        Self { kind, span }
+    }
 
-    /// A token was encountered where a different kind of construct was expected.
+    /// Total number of nodes in this subtree.
     ///
-    /// For example, seeing `")"` where an expression was expected, or an
-    /// identifier where a binary operator was required.
-    UnexpectedToken(TokenTypes),
+    /// Used to bound how much work one program can be, so an evaluation can be
+    /// given a worst case rather than merely being expected to finish.
+    pub fn node_count(&self) -> usize {
+        1 + self.children().map(Expr::node_count).sum::<usize>()
+    }
 
-    /// No valid expression could be parsed at the current position.
+    /// Length of the longest path from here to a leaf.
+    pub fn depth(&self) -> usize {
+        1 + self.children().map(Expr::depth).max().unwrap_or(0)
+    }
+
+    /// The direct subexpressions of this node, in evaluation order.
+    pub fn children(&self) -> impl Iterator<Item = &Expr> {
+        let slice: Vec<&Expr> = match &self.kind {
+            ExprKind::Number(_)
+            | ExprKind::Str(_)
+            | ExprKind::Bool(_)
+            | ExprKind::Null
+            | ExprKind::Ident(_) => Vec::new(),
+
+            ExprKind::Array(items) => items.iter().collect(),
+            ExprKind::Object(fields) => fields.iter().map(|(_, value)| value).collect(),
+            ExprKind::Field { object, .. } => vec![object.as_ref()],
+            ExprKind::Call { args, .. } => args.iter().collect(),
+            ExprKind::Alias { value, .. } => vec![value.as_ref()],
+            ExprKind::Sequence(steps) => steps.iter().collect(),
+        };
+
+        slice.into_iter()
+    }
+}
+
+/// What kind of expression a node is.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ExprKind {
+    /// A numeric literal, always `f64`.
+    Number(f64),
+
+    /// A string literal, from `STR(...)`.
     ///
-    /// This is typically raised when `parse_prefix` cannot recognize any
-    /// valid starting form (identifier, literal, unary operator, or `(`).
-    ExpectedExpression,
+    /// Shared rather than owned, so evaluating the literal hands back a
+    /// counter increment instead of allocating a fresh copy each time.
+    Str(Arc<str>),
+
+    /// `TRUE` or `FALSE`.
+    Bool(bool),
+
+    /// The `NULL` literal.
+    Null,
+
+    /// A name, resolved against the schema and any aliases in scope.
+    Ident(String),
+
+    /// `[a, b, c]`.
+    Array(Vec<Expr>),
+
+    /// `{name: value, ...}`, keeping the order the author wrote.
+    Object(Vec<(String, Expr)>),
+
+    /// `object.field`, or `items.0` for a position.
+    Field { object: Box<Expr>, field: String },
+
+    /// An operator or function applied to arguments.
+    ///
+    /// `name` is the registry's canonical name, already resolved from whatever
+    /// spelling appeared in source. `spelling` keeps what the author actually
+    /// wrote, so diagnostics can quote it back to them.
+    Call {
+        name: &'static str,
+        spelling: String,
+        args: Vec<Expr>,
+    },
+
+    /// `value AS name`, binding `name` for the rest of the enclosing sequence
+    /// and evaluating to `value`.
+    Alias { name: String, value: Box<Expr> },
+
+    /// `a; b; c`, evaluated in order, yielding the last.
+    Sequence(Vec<Expr>),
+}
+
+impl ExprKind {
+    /// A short description for diagnostics.
+    pub fn describe(&self) -> &'static str {
+        match self {
+            ExprKind::Number(_) => "a number",
+            ExprKind::Str(_) => "a string",
+            ExprKind::Bool(_) => "a boolean",
+            ExprKind::Null => "NULL",
+            ExprKind::Ident(_) => "a name",
+            ExprKind::Array(_) => "an array",
+            ExprKind::Object(_) => "an object",
+            ExprKind::Field { .. } => "a field access",
+            ExprKind::Call { .. } => "a call",
+            ExprKind::Alias { .. } => "an alias",
+            ExprKind::Sequence(_) => "a sequence",
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn leaf(n: f64) -> Expr {
+        Expr::new(ExprKind::Number(n), Span::EMPTY)
+    }
+
+    fn call(name: &'static str, args: Vec<Expr>) -> Expr {
+        Expr::new(
+            ExprKind::Call {
+                name,
+                spelling: name.to_string(),
+                args,
+            },
+            Span::EMPTY,
+        )
+    }
+
+    #[test]
+    fn a_leaf_is_one_node_one_level_deep() {
+        assert_eq!(leaf(1.0).node_count(), 1);
+        assert_eq!(leaf(1.0).depth(), 1);
+    }
+
+    #[test]
+    fn counts_every_node_in_the_tree() {
+        // ADD(1, MUL(2, 3)) — five nodes.
+        let tree = call("ADD", vec![leaf(1.0), call("MUL", vec![leaf(2.0), leaf(3.0)])]);
+
+        assert_eq!(tree.node_count(), 5);
+        assert_eq!(tree.depth(), 3);
+    }
+
+    #[test]
+    fn collections_and_fields_count_their_children() {
+        let array = Expr::new(ExprKind::Array(vec![leaf(1.0), leaf(2.0)]), Span::EMPTY);
+        assert_eq!(array.node_count(), 3);
+
+        let object = Expr::new(
+            ExprKind::Object(vec![("k".to_string(), leaf(1.0))]),
+            Span::EMPTY,
+        );
+        assert_eq!(object.node_count(), 2);
+
+        let field = Expr::new(
+            ExprKind::Field {
+                object: Box::new(object),
+                field: "k".to_string(),
+            },
+            Span::EMPTY,
+        );
+        assert_eq!(field.node_count(), 3);
+        assert_eq!(field.depth(), 3);
+    }
+
+    #[test]
+    fn sequences_and_aliases_count_their_children() {
+        let alias = Expr::new(
+            ExprKind::Alias {
+                name: "x".to_string(),
+                value: Box::new(leaf(5.0)),
+            },
+            Span::EMPTY,
+        );
+        let sequence = Expr::new(
+            ExprKind::Sequence(vec![alias, Expr::new(ExprKind::Ident("x".into()), Span::EMPTY)]),
+            Span::EMPTY,
+        );
+
+        assert_eq!(sequence.node_count(), 4);
+        assert_eq!(sequence.depth(), 3);
+    }
 }

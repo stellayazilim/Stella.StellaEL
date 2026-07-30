@@ -1,6 +1,32 @@
 [package]
-name = "StellaEL"
-version = "0.1.0"
-edition = "2024"
+name = "stellael"
+version = "0.2.0"
+edition = "2021"
+license = "MIT"
+description = "A small, side-effect free, statically checked expression language engine."
+repository = "https://github.com/stellayazilim/Stella.StellaEL"
 
+[lib]
+name = "stellael"
+# cdylib → the wasm32-unknown-unknown artifact
+# rlib   → Rust consumers and the test harness
+crate-type = ["cdylib", "rlib"]
+
+# The lexer, parser, checker and evaluator have no dependencies. wasm-bindgen is
+# only needed for the browser surface in `runtime`.
 [dependencies]
+wasm-bindgen = "0.2"
+
+# Rust emits bulk-memory instructions by default, which wasm-opt only accepts
+# when the feature is enabled explicitly.
+[package.metadata.wasm-pack.profile.release]
+wasm-opt = ["-Oz", "--enable-bulk-memory", "--enable-nontrapping-float-to-int"]
+
+# A policy engine is shipped to browsers, so the release build is tuned for size
+# rather than for the last few percent of speed.
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
