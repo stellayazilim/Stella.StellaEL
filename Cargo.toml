@@ -8,9 +8,16 @@ repository = "https://github.com/stellayazilim/Stella.StellaEL"
 
 [lib]
 name = "stellael"
-# cdylib → the wasm32-unknown-unknown artifact
+# cdylib → the artifact a host loads: a .dll/.so/.dylib for an in-process binding, and the
+#          wasm32-unknown-unknown module for the browser
 # rlib   → Rust consumers and the test harness
 crate-type = ["cdylib", "rlib"]
+
+# Named for what it is rather than after the package. Sharing the package name with the library
+# makes both targets want the same .pdb, which cargo warns about and intends to make an error.
+[[bin]]
+name = "playground"
+path = "src/main.rs"
 
 # The lexer, parser, checker and evaluator have no dependencies. wasm-bindgen is
 # only needed for the browser surface in `runtime`.
